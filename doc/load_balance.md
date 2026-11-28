@@ -1,10 +1,4 @@
-# DeepInfer Load Balance（Prefill 预算对齐顺序修正版）
-
-> 本副本基于 `/data/inputs/load_balance.md` 做最小一致性修正。核心结论：**你的判断成立**。Prefill 正式执行步必须是：
->
-> `本地拉取并预扣 → all-reduce MIN 得到 C_step → 用 C_step 反解 q → 整组同步执行 → 按 predicted − actual 修正`
->
-> 原文第4.5节正文本来就是这个意思，但第4.3节总流程图把 `CALC` 放在 `AR` 前，第4.5节末流程图又把“进入 all-reduce”画成执行后的本步回边，造成顺序矛盾。以下仅同步修正相关符号、流程图、状态流和伪代码，不扩展其余章节设计。预算口径采用：**拉取时扣预测值，执行后按 predicted − actual 修正**。
+# DeepInfer Load Balance
 
 ---
 
@@ -19,7 +13,6 @@
 7. [跨层状态与消息流](#7-跨层状态与消息流)
 8. [数值算例](#8-数值算例)
 9. [附录：关键伪代码汇总](#9-附录关键伪代码汇总)
-10. [本次修订说明](#10-本次修订说明)
 
 ---
 
@@ -42,9 +35,7 @@ DeepInfer 将大模型推理拆为三段**独立扩缩容**的执行单元：**P
 Prefill 侧最核心的两个机制：
 
 - **动态 chunk 反解**：不设固定 chunk size，而是由每步时间预算通过拟合的二次代价模型 `cost(q, c)` **反向解出**本步能推进的最大 token 数 `q`，使每步 GPU 占用率恒定贴近 100%，同时步长时间确定可控。
-- **步首 all-reduce MIN**：DP 组在正式步开始时，对各 rank 的本地剩余预算取最小值，形成全组统一的 `C_step`；各 rank 再用 `C_step` 反解自己的 `q`。用轻微保守换取同步气泡的消除。
-
-> **顺序不变量**：`拉取（本地检查/预扣） → 步首 all-reduce MIN → 反解 q → 同步执行 → 步末修正`。任何把正式步的 `CALC` 放在 `AR` 之前的写法均视为笔误。
+- **步首预算对齐（组内 all-reduce MIN）**：DP 组在每步**反解之前**先对齐最紧的剩余预算，用轻微保守换取同步气泡的消除。
 
 ---
 
@@ -117,7 +108,7 @@ flowchart TB
     DGN --> OUT
 ```
 
-**数据流主干**：请求进入后按是否含图像分流。图像走 VE 池生成 embedding 后回注队列；文本请求直接入分级队列。Prefill 引擎按桶**主动拉取**任务；拉取阶段只做本地容量检查和预扣。正式步先由 DP 组对齐预算，再反解并同步执行。完成后 KV 缓存迁移至 Decode 池，由 Decode LB 按二维启发式落卡，进入自回归解码并流式输出。
+**数据流主干**：请求进入后按是否含图像分流。图像走 VE 池生成 embedding 后回注队列；文本请求直接入分级队列。Prefill 引擎按桶**主动拉取**任务，完成预填充后 KV 缓存迁移至 Decode 池，由 Decode LB 按二维启发式落卡，进入自回归解码并流式输出。
 
 注意三条链路的**调度范式完全不同**：Prefill 是拉（pull），Decode 是推（push），Vision 是两段式（随机推 + 精确推）。这不是设计不一致，而是由各段的代价可预知程度决定的。
 
@@ -134,13 +125,10 @@ flowchart TB
 | `Q_b` | 桶 `b` 的单批算力配额上限 | ns |
 | `D_b` | 桶 `b` 上一轮的算力配额需求（观测值） | ns |
 | `N_b` | 分配给桶 `b` 的引擎数量 | 台 |
-| `b_i` | rank `i` 的本地剩余预算；拉取预扣与步末修正的唯一写入对象 | ns |
-| `C_step` | 本正式步的 DP 组统一预算，等于 `all-reduce(MIN)` 结果 | ns |
-| `P_i` | rank `i` 本正式步已拉取请求的预测耗时累计 | ns |
-| `A_i` | rank `i` 本正式步实际执行耗时累计 | ns |
 | `q` | 当前 prefill 步要推进的 token 数（**待求量**） | token |
 | `c` | 该序列已计算的前缀长度 | token |
 | `cost(q, c)` | 二次代价模型预测的本步耗时 | ns |
+| `C_quota` | `compute_quota_limit`，本步可用时间预算（**组内 all-reduce MIN 后的统一值**） | ns |
 | `C_budget` | 单步 token 硬上限 = 32,768 | token |
 | `load_rank` | DP rank 当前配额负载 | ns |
 | `R` | 解码请求数（并发） | 个 |
@@ -151,60 +139,24 @@ flowchart TB
 
 **配额是全系统统一的负载通货。** 一切「负载」都折算为纳秒级的 GPU 计算时间，而非请求数、token 数或显存占用。
 
-这样做的必要性来自代价跨度：一次 16K 预填充与一次 256K 预填充，在请求数上等价（都是 1），在二次代价模型下耗时可能相差两个数量级以上。任何以请求数为单位的均衡器在这类负载下都会产生极端倾斜。
+这样做的必要性来自代价跨度：一次 16K 预填充与一次 256K 预填充，在请求数上等价（都是 1），在二次代价模型下耗时相差约 **256 倍**。任何以请求数为单位的均衡器在这类负载下都会产生极端倾斜。
 
 ### 3.3 桶边界设计
 
-```text
+```
 Bucket 0 :  L < 16K        → 短上下文，q² 项主导，吞吐敏感
 Bucket 1 :  16K ≤ L < 64K  → 中上下文
 Bucket 2 :  64K ≤ L < 256K → 长上下文，q·c 项开始显著
 Bucket 3 :  L ≥ 256K       → 超长上下文，q·c 项主导，需独立隔离防 HOL
 ```
 
-边界按 **4 倍等比** 递增，目标是让每桶内部的代价动态范围大致恒定，使“桶内同质性”这一分桶有效性的前提成立。
+边界按 **4 倍等比** 递增。原因在于：二次代价模型中 `q·c` 交叉项使得相邻 4 倍长度区间的单步代价差异约一个数量级，等比分桶让每桶内部的代价动态范围大致恒定，从而使「桶内同质性」这一分桶有效性的前提成立。
 
 ---
 
 ## 4. Prefill Load Balancer
 
 Prefill 侧是五层嵌套结构，从外到内逐层收紧决策粒度。
-
-### 4.1 第 1 层：分桶隔离
-
-请求按 `L` 入桶，每桶拥有**独立的 FIFO 队列**和**独立的单批算力配额上限 `Q_b`**。
-
-`Q_b` 的作用不是限流，而是**控制单批最大停顿**。不同桶的 `Q_b` 差异极大：短桶可以给较小的 `Q_b`；长桶必须给较大的 `Q_b`，否则二次方程解出的 `q` 会小到不足以覆盖 kernel 启动开销。
-
-分桶的真实收益是**消除桶间 HOL 阻塞**：若无分桶，一个 256K 请求进入 FIFO 队首会让其后所有短请求等待数十倍于其自身计算时间。分桶后超长请求被关在 Bucket 3，只影响同桶请求。
-
-### 4.2 第 2 层：引擎数按上一轮配额需求占比动态重划
-
-每个统计周期结束时，计算各桶的引擎分配：
-
-```text
-D_total = Σ_b D_b
-N_b     = round( N_total × D_b / D_total )
-```
-
-并对 `N_b` 施加三项约束：
-
-1. **下限约束**：`N_b ≥ 1`。
-2. **最小迁移粒度**：`|N_b(new) - N_b(old)| ≥ Δ_min` 才实际执行迁移。
-3. **冷却期**：重划后进入冷却窗口，窗口内不再重划。
-
-用“上一轮”而不是即时值，是在控制回路中插入一阶滞后，避免“多分引擎 → 队列排空 → 收回引擎 → 再堆积”的正反馈振荡。代价是负载突变时收敛慢一个周期，但通常低于引擎反复迁移的冷启动成本。
-
-### 4.3 第 3 层：跨 DP 组拉取，且放弃前缀亲和
-
-常规 LLM router 会把相同前缀的请求粘到同一实例，以 prefix cache 命中复用 KV。DeepInfer 在长上下文 + 数据并行场景下的判断是：这笔收益可能小于它造成的负载倾斜损失，因此采用**拉取式**调度。
-
-拉取阶段与正式执行阶段必须分开：
-
-- **拉取阶段是本地行为**：rank `i` 读取 `b_i`，对请求剩余长度估算 `p_r = cost(L_r - c_r, c_r)`；若 `b_i ≥ p_r`，则出队并立即执行 `b_i ← b_i − p_r`、`P_i ← P_i + p_r`。不发起跨 rank 的 all-reduce。
-- **正式步才做组对齐**：拉取关闭后，DP 组做一次步首 `all-reduce(MIN)`，得到 `C_step`。
-
-拉取阶段不插入集合通信，是因为各 rank 的拉取次数由本地队列决定；不定的集体调用会让 rank 间调用次数错配，严重时造成挂死，也会破坏拉取式调度的自均衡。
 
 ```mermaid
 flowchart TD
@@ -219,21 +171,83 @@ flowchart TD
     HAS2 --> PULL
     HAS3 --> PULL
 
-    PULL{"本地拉取：b_i ≥ 队首预测 p_r?"}
-    PULL -->|"否 · 关闭本批，进入正式步"| AR["① 步首 all-reduce MIN<br/>C_step ← min(b_0..b_n₋₁)"]
+    PULL{"引擎剩余配额<br/>是否 ≥ 队首需求?"}
+    PULL -->|"否 · 继续计算当前批"| AR
     PULL -->|"是"| PICK["跨 DP 组：选择所属桶中<br/>剩余配额最充裕的引擎"]
     PICK --> RANK["DP 组内：分配给<br/>配额负载最低的 rank"]
-    RANK --> PRE["预扣 b_i ← b_i − p_r<br/>P_i ← P_i + p_r（本地，不通信）"]
-    PRE --> PULL
+    RANK --> AR
 
-    AR --> CALC["② 各 rank 以 C_step<br/>反解自己的 q_i"]
-    CALC --> EXEC["③ 整组同步执行 prefill 步<br/>推进 q_i token"]
-    EXEC --> UP["④ 修正 b_i ← b_i + (P_i − A_i)<br/>P_i,A_i 归零；累加 D_b"]
+    AR["DP 组内 all-reduce MIN<br/>C_quota ← min(rank 剩余预算)"]
+    AR --> CALC["单卡：取队首序列<br/>解 cost(q,c) = C_quota<br/>取 q* = min(正根, 32768)"]
+    CALC --> EXEC["执行 prefill 步<br/>推进 q* token"]
+    EXEC --> UP["更新配额负载<br/>累加本轮 D_b"]
     UP --> REBAL{"到达重划周期?<br/>且冷却期已过"}
     REBAL -->|"是"| REDIST["按 D_b/ΣD 占比<br/>重新划分 N_b"]
     REBAL -->|"否"| PULL
     REDIST --> PULL
 ```
+
+> **顺序要点**：`all-reduce(MIN)` 必须在反解 `q` **之前**完成。各 rank 用同一个 `C_quota` 反解各自的 `q`，再同步执行——顺序颠倒会用本地预算反解，直接产生同步气泡。详见 4.5。
+
+### 4.1 第 1 层：分桶隔离
+
+请求按 `L` 入桶，每桶拥有**独立的 FIFO 队列**和**独立的单批算力配额上限 `Q_b`**。
+
+`Q_b` 的作用不是限流，而是**控制单批最大停顿**。不同桶的 `Q_b` 差异极大：短桶可以给较小的 `Q_b`（因为单 token 便宜，小预算也能推进很多 token），长桶必须给较大的 `Q_b`（否则二次方程解出的 `q` 会小到不足以覆盖 kernel 启动开销，退化成逐 token 计算）。
+
+分桶的真实收益是**消除桶间 HOL 阻塞**：若无分桶，一个 256K 请求进入 FIFO 队首会让其后所有短请求等待数十倍于其自身计算时间。分桶后超长请求被关在 Bucket 3，只影响同桶请求。
+
+### 4.2 第 2 层：引擎数按上一轮配额需求占比动态重划
+
+每个统计周期结束时，计算各桶的引擎分配：
+
+```
+D_total = Σ_b D_b
+N_b     = round( N_total × D_b / D_total )
+```
+
+并对 `N_b` 施加三项约束：
+
+1. **下限约束**：`N_b ≥ 1`，保证每桶至少有 1 个引擎，避免某桶瞬时归零导致请求无限堆积。
+2. **最小迁移粒度**：`|N_b(new) - N_b(old)| ≥ Δ_min` 才实际执行迁移，抑制小幅抖动引发的无效搬迁。
+3. **冷却期**：重划后进入冷却窗口，窗口内不再重划。
+
+**为什么用「上一轮」而非即时值**——这是本设计最关键的控制论细节：
+
+```
+即时反馈会形成正反馈振荡：
+  桶2 多分 2 个引擎 → 桶2 排空变快 → D_2 骤降 → 下轮收回 2 个引擎
+  → 桶2 堆积 → D_2 暴涨 → 下轮又加 2 个 → ……
+```
+
+用上一轮观测值相当于在控制回路中插入**一阶滞后**，把振荡系统变成收敛系统。代价是负载突变时收敛慢一个周期，这个代价远小于引擎反复迁移的冷启动成本（KV 池重建、权重重新驻留、cache 预热）。
+
+```mermaid
+stateDiagram-v2
+    [*] --> 观测: 周期开始
+    观测 --> 聚合: 收集各桶 D_b
+    聚合 --> 判定: 计算 N_b(new)
+    判定 --> 稳态: 变化量 < Δ_min 或 冷却中
+    判定 --> 迁移: 变化量 ≥ Δ_min 且 冷却已过
+    迁移 --> 预热: 引擎切换桶归属
+    预热 --> 稳态: KV 池重建 · cache 预热完成
+    稳态 --> 观测: 下一周期
+    稳态 --> [*]: 池缩容
+```
+
+### 4.3 第 3 层：跨 DP 组拉取，且放弃前缀亲和
+
+**这是与主流 LLM 路由最反直觉的一处设计。**
+
+常规做法（vLLM / SGLang 系 router）会把相同前缀的请求粘到同一实例，靠 prefix cache 命中复用 KV，省掉重复计算。DeepInfer 的判断是：在长上下文 + 数据并行场景下，这笔收益**小于**它造成的负载倾斜损失。
+
+原因有三：
+
+- **热门前缀制造热点**。系统提示词、常用模板、被反复引用的长文档会形成极强的访问倾斜，被粘到的实例打满，其余实例空转。倾斜损失的规模是「整台机器闲置」，而 prefix cache 收益的规模只是「部分前缀重算」。
+- **长上下文下前缀占比下降**。256K 请求中系统前缀可能只占 1%，命中的边际收益微弱，却要为此承担全局倾斜。
+- **任意引擎都能命中任意前缀**。既然前缀计算不依赖本地状态（无粘性约束），位置自由度就可以**全部让给负载均衡**。这是放弃亲和的前置条件——若 KV 缓存是本地独占且不可迁移的，这个选择不成立。
+
+调度范式因此反转为**拉取式**：
 
 ```mermaid
 sequenceDiagram
@@ -242,153 +256,160 @@ sequenceDiagram
     participant E2 as Engine 2 (桶2)
     participant E3 as Engine 3 (桶2)
 
-    Note over E1,E3: 各引擎维护本地剩余预算 b_i
-    E1->>Q: 拉任务（b_i=42ms）
+    Note over E1,E3: 各引擎维护剩余配额 remaining_quota
+    E1->>Q: 拉任务（remaining=42ms）
     Q-->>E1: req_A（预测 38ms）✓ 装得下
-    Note over E1: b_i ← 4ms；P_i += 38ms
+    Note over E1: remaining ← 4ms
     E1->>Q: 再拉
     Q-->>E1: req_B（预测 21ms）✗ 装不下
-    Note over E1: 停止拉取，进入正式步
+    Note over E1: 停止拉取，进入计算
 
-    E2->>Q: 拉任务（b_i=60ms）
+    E2->>Q: 拉任务（remaining=60ms）
     Q-->>E2: req_B（预测 21ms）✓
-    Note over E2: b_i ← 39ms，继续拉
+    Note over E2: remaining ← 39ms，继续拉
 
-    Note over E1,E3: ① 步首 all-reduce MIN：全组得到同一个 C_step
-    Note over E1,E3: ② 各 rank 用 C_step 反解 q_i
-    par ③ 整组同步执行
+    par 并行执行
         E1->>E1: prefill 步（含 req_A）
         E2->>E2: prefill 步（含 req_B, req_C）
         E3->>E3: prefill 步（含 req_D..req_G）
     end
-    Note over E1,E3: ④ b_i ← b_i + (P_i − A_i)
+
+    Note over E1,E3: 算得多的自然少拿，算得少的自然多拿<br/>无需中心节点维护实时负载表
 ```
 
-拉式调度的核心优势是**自均衡**：处理能力强的实例自动承担更多任务，处理能力弱的自动少拿，无需中心调度器维护全局实时负载视图。
+拉式调度的核心优势是**自均衡**：处理能力强的实例自动承担更多任务，处理能力弱的自动少拿，无需中心调度器维护全局实时负载视图。这在引擎数量大、执行时间方差高的场景下，比推送式调度少一个协调瓶颈和一份一致性难题。
+
+> **拉取实现要点**：只检查本桶 FIFO **队首**一个请求——装得下就出队，装不下立即停止拉取。绝不能扫描整条队列去"挑一个装得下的"，否则后到的短请求会插队越过队首长请求，破坏 FIFO、在桶内重新引入 HOL 阻塞。
 
 ### 4.4 第 4 层：DP 组内部选配额负载最低的 rank
 
-一个请求跨 DP 组选择引擎后，在目标 DP 组内按 `load_rank` 最小选择 rank。
+一个 batch 交给一个 DP 组后，组内按 `load_rank` 最小选择 rank。
 
 `load_rank` 的口径必须与跨层统一——是**已分配配额的累计预测耗时**，不是请求数、不是当前 KV 占用：
 
-```text
+```
 load_rank = Σ_{r ∈ assigned(r)} predicted_cost(r)
 ```
 
-`load_rank` 回答“请求分给谁”，`b_i` 回答“本步能跑多久”；二者同源但生命周期不同。请求完成时也应按 `(P−A)` 口径修正 `load_rank`，避免只增不减。
+两个请求数同为 4 的 rank，若一个装了 4 个 32K 请求、另一个装了 4 个 2K 请求，其真实负载相差近一个数量级。以请求数判定会把任务继续压给前者。
 
-### 4.5 第 5 层：步首预算对齐，再从预算反解 chunk size
+### 4.5 步首预算对齐与单卡 chunk 反解
+
+**每个 prefill 步的固定顺序是：**
+
+1. DP 组对所有 rank 的剩余预算做一次 `all-reduce(MIN)`，得到统一步预算 `C_quota`。
+2. 各 rank 用同一个 `C_quota` 对各自队首序列反解本步可推进的 `q`。
+3. 执行 chunk，更新 `rank.remaining_quota`。
+4. 进入下一 DP 步，重新做 `all-reduce(MIN)`。
+
+> **顺序不能反过来**：若先按本地剩余预算反解 `q`、再 all-reduce，则反解使用的预算不是组内统一预算，各 rank 步长不一致，会直接产生同步气泡。all-reduce 是反解的**前置步骤**，不是收尾步骤。
+
+这是 Prefill 侧最核心的机制。
+
+#### 步首预算对齐：all-reduce MIN（反解的前置步骤）
+
+每个 prefill 步开始前，DP 组对各 rank 的剩余预算做一次 `all-reduce(MIN)`，取全组最小值作为统一步预算 `C_quota`。**无 pending 请求的 rank 也必须参与同一次 collective**（上报一个足够大的预算值，即不拉低 MIN），只是本步跳过执行——否则 collective 的参与 rank 集合不一致会导致死锁。
+
+```mermaid
+flowchart LR
+    subgraph BEFORE["对齐前 · 各 rank 剩余预算"]
+        R0["rank0: 3.2 ms"]
+        R1["rank1: 8.7 ms"]
+        R2["rank2: 1.4 ms"]
+        R3["rank3: 5.1 ms"]
+    end
+    BEFORE --> AR["all-reduce MIN"]
+    AR --> AFTER["统一预算 C_quota = 1.4 ms"]
+    AFTER --> EX["全组按 1.4 ms 反解 q<br/>同步执行，同步结束"]
+```
+
+**为什么必须对齐**：DP 组内部存在同步点（AllGather / ReduceScatter），**组步长由最慢 rank 决定**。若各 rank 按自己的预算走：
+
+```
+rank2 用 1.4ms 算完 → 在同步点空等
+rank1 用 8.7ms 算完 → 全组被拖住 8.7ms
+rank2 的等待时间 = 8.7 - 1.4 = 7.3ms，纯浪费
+```
+
+对齐后所有人都按最紧的预算走，代价是 rank1 少算一些（略保守），收益是**同步气泡归零**。这是用少量利用率换取步长的确定性——对于需要稳定 TTFT 分位的在线服务，确定性本身就值钱。
+
+**实现注意**：MIN 归约应走 NVLink / 高速互联，且需与计算流水重叠（在上一步的尾部发起），否则归约本身的延迟会吃掉收益。
 
 #### 二次代价模型
 
-```text
+```
 cost(q, c) = a·q² + b·q·c + d·q + e·c + f
 ```
 
 | 项 | 物理含义 |
 |---|---|
 | `a·q²` | 本次 chunk 内部的 self-attention（三角因果部分） |
-| `b·q·c` | 本次 chunk 对已算前缀的 cross-attention，边际成本随前缀线性增长 |
+| `b·q·c` | 本次 chunk 对已算前缀的 cross-attention —— **边际成本随前缀线性增长** |
 | `d·q` | 线性层、FFN 的逐 token 开销 |
 | `e·c` | 已有 KV 的读取开销 |
 | `f` | kernel 启动、固定开销 |
 
-系数 `a, b, d, e, f` 应由目标硬件上的离线 profiling 拟合，并按 GPU 型号分别维护。
+系数 `a, b, d, e, f` 由离线 profiling 数据在目标硬件上最小二乘拟合得到，需按 GPU 型号分别拟合。
 
-#### 正式步执行顺序
-
-```text
-# 每个正式 prefill 步执行一次
-C_step = all_reduce_min([b_0, b_1, ..., b_{n-1}])   # ① 先对齐；全组同值
-q_i    = solve_q(C_step, c_i)                       # ② 后反解；纯本地，含回代校验与 clamp
-A_i    = execute_chunk(q_i)                         # ③ 整组同步执行
-b_i   ← b_i + (P_i − A_i)                           # ④ 按预测与实际的差修正
-P_i   ← 0; A_i ← 0; c_i ← c_i + q_i
-b_i   ← max(b_i, −Q_b)                              # 防御性下界，避免长期负预算锁死
-```
-
-`all-reduce(MIN)` 的输入是各 rank 同物理量（纳秒）的本地剩余预算；输出 `C_step` 才是全组共同可行的时间上界。若先按各自的本地预算反解 `q`，再归约，归约输入已经被各 rank 不同的前缀 `c` 污染，无法形成一致的组步长保证。
+`q·c` 交叉项是**动态 chunk 存在的全部理由**：固定 chunk size 下，随着 `c` 增长，同样的 `q` 耗时不断上升，最终打穿时延预算。
 
 #### 反解二次方程
 
-给定统一步预算 `C_step` 和当前前缀长度 `c`，求解 `q`：
+给定步首对齐后的统一预算 `C_quota` 和当前前缀长度 `c`，求解 `q`：
 
-```text
-a·q² + (b·c + d)·q + (e·c + f − C_step) = 0
+```
+a·q² + (b·c + d)·q + (e·c + f - C_quota) = 0
 
 令  A = a
     B = b·c + d
-    C = e·c + f − C_step
+    C = e·c + f - C_quota
 
-判别式  Δ = B² − 4AC
+判别式  Δ = B² - 4AC
 
-若 Δ < 0  → q* = q_min（至少前进一步，防死锁）
-若 Δ ≥ 0 → q* = floor((−B + √Δ) / (2A))
+若 Δ < 0  → 预算连最小推进都不足，退化为 q = q_min（至少前进一步，防死锁）
+若 Δ ≥ 0 → q* = floor( (-B + √Δ) / (2A) )
 ```
 
 最终取值：
 
-```text
-q_final = clamp(q*, q_min, min(C_budget, L − c))
-        = clamp(q*, q_min, min(32768, 剩余未算 token))
 ```
+q_final = min( max(q*, q_min), min(C_budget, L - c) )
+```
+
+若 `L - c < q_min`，则直接取 `q_final = L - c`，即最后不足 `q_min` 的尾块；避免 `clamp` 下界大于上界。
 
 ```mermaid
 flowchart TD
-    S["开始正式 prefill 步<br/>拉取已完成并预扣"] --> AR["① all-reduce MIN<br/>C_step = min_i b_i"]
-    AR --> CALC["② 组装系数<br/>A=a, B=b·c+d, C=e·c+f−C_step"]
-    CALC --> DELTA{"Δ = B²−4AC<br/>Δ ≥ 0 ?"}
+    S["DP 步开始<br/>各 rank 汇报 remaining_quota"] --> AR["all-reduce(MIN)<br/>C_quota = min(rank.remaining_quota)"]
+    AR --> CHK{"C_quota ≥ MIN_USEFUL_BUDGET<br/>且本 rank 有 pending?"}
+    CHK -->|"否"| END["本步跳过执行<br/>仍参与下一次 collective"]
+    CHK -->|"是"| CALC["取队首序列，已知 c<br/>组装 A=a, B=b·c+d, C=e·c+f-C_quota"]
+    CALC --> DELTA{"Δ = B²-4AC<br/>Δ ≥ 0 ?"}
     DELTA -->|"Δ &lt; 0"| MINQ["q* = q_min<br/>预算不足，最小推进"]
-    DELTA -->|"Δ ≥ 0"| ROOT["q* = floor((−B+√Δ)/2A)"]
-    MINQ --> CLAMP["q_final = clamp(q*, q_min,<br/>min(32768, L−c))"]
-    ROOT --> CLAMP
-    CLAMP --> EXEC["③ 执行该 chunk"]
-    EXEC --> UPD["④ c ← c + q_final<br/>b_i ← b_i + (P_i − A_i)"]
-    UPD --> MORE{"队列还有请求<br/>且 b_i ≥ 最小可用预算?"}
-    MORE -->|"是"| PULLN["下一轮本地拉取"]
-    PULLN --> ARN["下一步的 all-reduce MIN<br/>可在步尾异步发起，与计算重叠"]
-    ARN --> MORE2["下一步执行"]
-    MORE -->|"否"| END["本轮结束"]
+    DELTA -->|"Δ ≥ 0"| ROOT["q* = floor((-B+√Δ)/2A)"]
+    MINQ --> CLAMP
+    ROOT --> CLAMP["q_final = min(max(q*, q_min),<br/>min(32768, L-c))"]
+    CLAMP --> EXEC["执行该 chunk"]
+    EXEC --> UPD["c ← c + q_final<br/>rank.remaining_quota ← rank.remaining_quota - 实际耗时"]
+    UPD --> NEXT["进入下一 DP 步<br/>重新 all-reduce(MIN)"]
 ```
 
 #### 数值稳定性要点 **【工程推演】**
 
-- **浮点误差方向**：`floor` 之后必须做 `cost(q_final, c) ≤ C_step` 的回代校验；若略微超预算，则 `q_final -= 1` 重试。
-- **Δ 接近 0**：改用 `q = −B/(2A)`（顶点公式）以避免求根公式的有效位损失。
-- **A 接近 0**：方程退化为一次，`q = (C_step − e·c − f)/(b·c + d)`。
-- **q_min 死锁防护**：必须保证每步至少推进 `q_min` 个 token，避免“预算太小 → q=0 → 下轮预算更小”的永久停滞。
+- **浮点误差方向**：`floor` 之后必须再做一个 `cost(q_final, c) ≤ C_quota` 的回代校验，若因浮点误差略微超预算，则 `q_final -= 1` 重试。绝不能依赖解析解的直接取值。
+- **Δ 接近 0**：此时 `√Δ` 的有效位数急剧损失，改用 `q = -B/(2A)`（顶点公式）而非求根公式。
+- **A 接近 0**：若拟合出的 `a` 极小（短序列区间二次项不显著），方程退化为一次，`q = (C_quota - e·c - f)/(b·c + d)`。实现上应判断 `a` 的量级走不同分支。
+- **q_min 死锁防护**：必须保证每步至少推进 `q_min` 个 token。否则会出现「预算太小 → q=0 → 不推进 → 下轮预算更小」的永久性停滞。这是本机制最容易踩的坑。
 
-#### 为什么必须先对齐再反解
+#### 为什么必须动态
 
-DP 组内部存在同步点（AllGather / ReduceScatter，或 MoE 的 dispatch / combine），**组步长由最慢 rank 决定**。若各 rank 先按自己的预算走：
+| 场景 | 固定 chunk size | 动态反解 |
+|---|---|---|
+| 短前缀（`c` 小） | 预算大量剩余，GPU 空转 | `q` 自动放大，吃满预算 |
+| 长前缀（`c` 大） | `q·c` 项暴涨，单 chunk 打穿 SLO | `q` 自动收缩，步长时间恒定 |
+| 混合长度批 | 只能按最坏情况设小 chunk，普遍低效 | 每条序列各自解各自的 `q` |
 
-```text
-rank2 用 1.4ms 算完 → 在同步点空等
-rank1 用 8.7ms 算完 → 全组被拖住 8.7ms
-rank2 的等待时间 = 8.7 − 1.4 = 7.3ms，纯浪费
-```
-
-步首对齐后，全组按 `C_step = 1.4ms` 反解并执行，同步气泡在代价模型误差较小时接近零；代价是预算较宽裕的 rank 本步少算，工作量后移。
-
-```mermaid
-flowchart LR
-    subgraph BEFORE["步首 · 拉取预扣后的各 rank 剩余预算"]
-        R0["rank0: 3.2 ms"]
-        R1["rank1: 8.7 ms"]
-        R2["rank2: 1.4 ms"]
-        R3["rank3: 5.1 ms"]
-    end
-    BEFORE --> AR["① all-reduce MIN（步首）"]
-    AR --> AFTER["C_step = 1.4 ms（全组同值）"]
-    AFTER --> EX["② 各 rank 按 C_step 反解各自 q_i<br/>③ 同步执行，同步结束"]
-    EX --> FIX["④ 修正 b_i ← b_i + (P_i − A_i)"]
-    FIX -. "步尾异步发起，服务下一步" .-> ARN["下一步的 all-reduce MIN"]
-```
-
-**实现注意**：MIN 归约应走 NVLink / 高速互联。可以在上一步尾部异步发起，使本步步首只需等待结果；这条虚线表示**下一步的归约**，不是“本步执行后再对本步做对齐”。若不做重叠，则退化为步首同步发起，归约延迟会暴露在关键路径上。
-
-一个正式步内若连续执行多个 chunk，步首只做一次 `all-reduce(MIN)`；后续 chunk 使用 `C_step − 本步已耗预测` 递减，不再重复归约。若各 rank 的 chunk 数或集体调用次数不一致，会造成同步错配。
+反解法的效果是**把每步 GPU 占用率钉在接近 100%，同时把步长时间钉在预算之内**——两个通常互相冲突的目标同时达成。
 
 ---
 
@@ -405,7 +426,7 @@ Decode 每步只产 1 个 token，计算量极小，**瓶颈从算力转移到�
 | **请求数 `R`** | 每步 batch size → kernel 调度效率、GEMM 规模、CUDA graph 复用 | 只按 R 分：可能把 10 个 128K 请求塞进一张卡，显存带宽打爆 |
 | **总 KV 长度 `K`** | attention 部分的开销 → 显存带宽压力、KV 容量占用 | 只按 K 分：可能给某卡塞 200 个短请求，batch 维度爆炸、调度开销压倒计算 |
 
-两个维度必须同时考虑，因为它们的组合决定真实耗时，而二者在请求间是解耦的：短请求可以高并发，长请求通常低并发。
+两个维度**必须同时压平**，因为它们的乘积/组合才决定真实耗时，而二者在请求间是解耦的（短请求可以高并发，长请求通常低并发）。
 
 ### 5.3 负相关配对启发式（DualPath 组内调度）
 
@@ -429,25 +450,27 @@ flowchart TD
     EVICT --> PLACE
 ```
 
-启发式的内在逻辑：
+**启发式的内在逻辑**：
 
-- **短请求 → (R 低, K 高) 的卡**：短请求 KV 增量小，在 K 维度上不添乱，在 R 维度上把这张卡补平。
-- **长请求 → (K 低) 的卡**：长请求会持续吃 KV 容量且注意力开销随长度增长，必须留给容量余量最大的卡。
+- **短请求 → (R 低, K 高) 的卡**。短请求 KV 增量小，对显存带宽压力轻，正好填进「KV 已经很长但请求数少」的卡。它在 K 维度上不添乱，在 R 维度上把这张卡补平。
+- **长请求 → (K 低) 的卡**。长请求会持续吃 KV 容量且注意力开销随长度增长，必须留给容量余量最大的卡。
 
-该启发式必须配合 KV 容量硬水位：短请求偏好高 KV 卡会继续抬高该卡的 K，水位之外应拒绝、换出或降级。
+本质是 **A 维度的富余去补 B 维度的亏空**，让每张卡的 `(R, K)` 二维向量尽量收敛到同一条均衡线上，而不是各自压平一个维度。
 
 ### 5.4 打分函数 **【工程推演】**
 
-一个满足上述语义的可实现形式是归一化加权距离：
+DualPath 组内调度的完整打分式未公开，一个满足上述语义的可实现形式是归一化加权距离：
 
-```text
-score(gpu, req) = w_R · (R_gpu + 1 − α·is_short(req)) / R_max
+```
+score(gpu, req) = w_R · (R_gpu + 1 - α·is_short(req)) / R_max
                 + w_K · (K_gpu + L_req) / K_max
 
 选择 argmin score
 ```
 
-其中 `is_short` 项实现“短请求偏好低并发卡”，`(K_gpu + L_req)` 项实现“长请求避开高 KV 卡”，`w_R / w_K` 按实测的 batch 维度与注意力维度耗时占比标定。
+其中 `is_short` 项实现「短请求偏好低并发卡」，`(K_gpu + L_req)` 项实现「长请求避开高 KV 卡」，`w_R / w_K` 按实测的 batch 维度与注意力维度耗时占比标定。
+
+需注意这套启发式的**固有张力**：短请求偏好高 KV 卡，会让高 KV 卡的 K 进一步上升。因此必须配合 KV 容量硬水位作为约束边界，启发式只在水位之内生效。
 
 ---
 
@@ -459,7 +482,9 @@ score(gpu, req) = w_R · (R_gpu + 1 − α·is_short(req)) / R_max
 
 - 代价由**图像分辨率**决定，与 token 数无关；
 - **不可 chunk 拆分**——一次 ViT 前向是原子操作；
-- 代价在路由时刻可直接由 patch 数算出。
+- 代价在路由时刻**精确可知**，无需模型预测。
+
+第三条是关键差异：Prefill 需要二次模型估计耗时，Decode 需要二者联合启发式，而 Vision **可以直接算出确切代价**。这决定了它可以采用最精确的策略而无需承担预测误差。
 
 ### 6.2 两级路由
 
@@ -482,17 +507,40 @@ flowchart LR
     RET --> CONT["进入 LLM 主流程 prefill"]
 ```
 
-**L1 — 机器粒度随机选择**：预填充机器随机挑一台 VE 机器。视觉编码请求数量大、单个代价小，随机分配在统计意义下通常足够均衡；随机选择也无状态，避免维护过期全局负载表。
+**L1 — 机器粒度随机选择**
 
-**L2 — 机内按 patch 数精确最少载**：
+预填充机器需要编码图像时，**随机**挑一台视觉编码器机器（该机器的每张卡各挂一个视觉编码器）。
 
-```text
+这里用随机而非 least-loaded 是有意为之：
+
+- 视觉编码请求**数量大、单个代价小**，随机分配在统计意义下已足够均衡（大数定律下各机落差不显著）；
+- 维护一张跨机全局 VE 负载表的通信频率与请求频率同量级，同步开销会抵消均衡收益；
+- 随机选择**无状态**，天然避免了负载表的一致性与过期问题。
+
+**L2 — 机内按 patch 数精确最少载**
+
+选定机器后，交给当前处理 patch 数最少的 GPU：
+
+```
 P(img) = (width / patch_size) × (height / patch_size)
 
 target_gpu = argmin_{g ∈ machine} in_flight_patches(g)
 ```
 
-机内状态是单机局部状态，读取成本低，因此可采用精确的 least-loaded。
+机内是**单机局部状态**，读取成本极低（一次原子读），因此这里可以用精确的 least-loaded，而不必像 L1 那样退化为随机。
+
+**L1 随机 + L2 精确**这个组合不是随意的：它精确对应了「跨机状态昂贵、机内状态廉价」的拓扑现实。
+
+### 6.3 patch 数作为负载度量的优势
+
+| 特性 | 说明 |
+|---|---|
+| 零成本 | 从图像尺寸直接算出，不需执行、不需 profiling |
+| 精确 | 无模型拟合误差，ViT 计算量与 patch 数严格线性 |
+| 可累加 | 在途 patch 数可用原子计数器维护，`dispatch` 时加、`done` 时减 |
+| 无需预测 | 与 Prefill 的二次模型、Decode 的启发式形成鲜明对比 |
+
+这是三段中**唯一能做到零误差负载预估**的一段，因此也是三段中调度最简单的一段。
 
 ---
 
@@ -507,6 +555,7 @@ sequenceDiagram
     participant PE as Prefill Engine
     participant DLB as Decode LB
     participant DE as Decode GPU
+    participant CTRL as 重划控制器
 
     C->>GW: 请求（prompt + 可选图像）
     alt 含图像
@@ -518,20 +567,18 @@ sequenceDiagram
     GW->>GW: 计算 L，判定桶 B
     GW->>PQ: 入 Bucket B 队列
 
-    loop 本地拉取循环
-        PE->>PQ: 查询队首预测耗时 p_r
-        alt b_i ≥ p_r
+    loop 引擎拉取循环
+        PE->>PQ: 查询队首预测耗时
+        alt remaining_quota ≥ 预测耗时
             PQ-->>PE: 派发请求
-            PE->>PE: b_i −= p_r；P_i += p_r（本地预扣）
         else 装不下
-            PQ-->>PE: 空，关闭本批
+            PQ-->>PE: 空
         end
     end
 
-    PE->>PE: ① all-reduce MIN：C_step = min_i b_i
-    PE->>PE: ② 解 cost(q,c)=C_step → q_final
-    PE->>PE: ③ 执行 chunk，推进 q_final
-    PE->>PE: ④ b_i += (P_i − A_i)
+    PE->>PE: all-reduce(MIN) 对齐组内预算 → C_quota
+    PE->>PE: 解 cost(q,c)=C_quota → q_final
+    PE->>PE: 执行 chunk，推进 q_final
 
     PE->>PE: prefill 完成，产出 KV
     PE->>DLB: KV 迁移 + (R, K) 画像
@@ -540,7 +587,8 @@ sequenceDiagram
     DE-->>C: 流式 token 输出
 
     Note over PE: 周期末上报 D_b
-    DLB->>DLB: 下一周期按 D_b/ΣD 重划 N_b
+    PE->>CTRL: 上报 D_b
+    CTRL->>PE: 下一周期按 D_b/ΣD 重划 N_b
 ```
 
 ### 状态同步清单
@@ -548,14 +596,13 @@ sequenceDiagram
 | 状态 | 生产者 | 消费者 | 同步方式 | 一致性要求 |
 |---|---|---|---|---|
 | `D_b`（桶配额需求） | Prefill engine | 重划控制器 | 周期上报聚合 | **允许滞后一轮**（设计如此） |
-| `b_i`（本地剩余预算） | Prefill engine 自身 | 自身 + 本地拉取调度 | 本地 | 强一致（单写者） |
-| `C_step`（统一步预算） | DP 组 | 组内 rank | all-reduce MIN | 强一致（每正式步同步） |
-| `P_i, A_i` | Prefill engine 自身 | 自身步末修正 | 本地 | 强一致；步末清零 |
+| `remaining_quota` | Prefill engine 自身 | 自身 + 拉取调度 | 本地 | 强一致（单写者） |
+| `C_quota` | DP 组 | 组内 rank | all-reduce MIN（步首，反解前） | 强一致（每步同步） |
 | `(R, K)` | Decode GPU | Decode LB | 周期上报 / 事件驱动 | 最终一致，容忍过期 |
 | `in_flight_patches` | VE GPU | 机内调度器 | 原子计数 | 强一致（单机内） |
 | `load_rank` | DP rank | 组内调度 | 本地 / 组内广播 | 强一致 |
 
-一致性要求是分层的：跨机 `(R, K)` 通常容忍最终一致；组内 `C_step` 必须在反解和执行前达到一致。
+注意**一致性要求的分层**：跨机的 `(R, K)` 容忍最终一致（过期一个周期只导致轻微次优落卡），而组内的 `C_quota` 和 `load_rank` 必须强一致（不一致直接导致同步气泡或倾斜）。这与「跨机状态昂贵、机内状态廉价」的同一条拓扑现实一致。
 
 ---
 
@@ -563,188 +610,191 @@ sequenceDiagram
 
 ### 8.1 算例 A：动态 chunk 反解
 
-**设定**（数值仅用于展示机制，非真实 profiling 结果）：
+**设定**（数值为示意，用于展示机制，非真实 profiling 结果）：
 
-```text
+```
 a = 3.0e-6 ns/token²      b = 2.0e-6 ns/token²
 d = 4.0e-3 ns/token       e = 2.0e-3 ns/token
 f = 5.0e5 ns（≈0.5 ms 固定开销）
-C_step = 20,000,000 ns（20 ms）    c = 32,768
+C_quota = 20,000,000 ns（20 ms）    c = 32,768（已完成一个满 chunk）
 ```
 
-```text
+**组装系数**：
+
+```
 A = a              = 3.0e-6
-B = b·c + d        = 0.069536
-C = e·c + f − C_step
-  = 65.536 + 500,000 − 20,000,000 = −19,434,434
-
-Δ = B² − 4AC ≈ 233.218
-√Δ ≈ 15.2715
-q* ≈ 2,533,667
+B = b·c + d        = 2.0e-6 × 32768 + 4.0e-3 = 0.065536 + 0.004 = 0.069536
+C = e·c + f - C_quota
+  = 2.0e-3 × 32768 + 5.0e5 - 2.0e7
+  = 65.536 + 500,000 - 20,000,000
+  = -19,499,934.464
 ```
 
-结果远超 32,768，说明在此设定下 token 硬上限是活跃约束：
+**求根**：
 
-```text
-q_final = min(2,533,667, 32,768) = 32,768
+```
+Δ = B² - 4AC
+  = 0.069536² - 4 × 3.0e-6 × (-19,499,934.464)
+  = 0.004835 + 233.999214
+  = 234.004049
+√Δ ≈ 15.2972
+
+q* = (-0.069536 + 15.2972) / (2 × 3.0e-6)
+   = 15.227664 / 6.0e-6
+   ≈ 2,537,944
 ```
 
-动态反解的价值主要体现为兜底：硬件更慢、预算更紧或前缀极长时，自动收缩 `q`，降低打穿 SLO 的风险。
+**这个结果远超 32,768，说明什么？** 说明在 `c = 32K`、预算 20ms 的设定下，二次项尚未成为约束，**token 硬上限 `C_budget` 才是活跃约束**。于是：
+
+```
+q_final = min(2,537,944, 32,768) = 32,768
+```
+
+**换一个更长的场景**才能看到二次项发力。设 `c = 262,144`（256K 前缀），预算仍为 20 ms：
+
+```
+B = 2.0e-6 × 262144 + 0.004 = 0.524288 + 0.004 = 0.528288
+C = 2.0e-3 × 262144 + 500,000 - 20,000,000 = 524.288 + 500,000 - 20,000,000 = -19,499,476
+Δ = 0.528288² + 12e-6 × 19,499,476 = 0.279089 + 233.994 = 234.273
+√Δ = 15.3066
+q* = (-0.528288 + 15.3066) / 6.0e-6 = 14.7783 / 6.0e-6 ≈ 2,463,054
+```
+
+仍被 32K 上限夹住。这揭示了一个**重要工程结论**：在示例系数与 20 ms 预算下，32,768 的 token 硬上限通常是**主导约束**；二次项主要在超长前缀叠加更小时间预算时成为活跃约束。动态反解的真正价值是兜底：当硬件更慢、预算更紧或前缀极长时自动收缩 `q`，防止打穿 SLO。固定 chunk 方案在这些场景只能靠人工下调 chunk size，而那是全局静态的、无法适应批内长度差异。
 
 ### 8.2 算例 B：all-reduce MIN 的收益
 
-```text
-步首、all-reduce 前的本地剩余预算：
-rank0 3.2 ms，rank1 8.7 ms，rank2 1.4 ms，rank3 5.1 ms
-C_step = min(...) = 1.4 ms
+```
+rank0 剩余预算 3.2 ms → 可反解 q = 4,096
+rank1 剩余预算 8.7 ms → 可反解 q = 11,264
+rank2 剩余预算 1.4 ms → 可反解 q = 1,792
+rank3 剩余预算 5.1 ms → 可反解 q = 6,528
 ```
 
 | 策略 | 组步长 | rank2 空闲 | rank1 空闲 |
 |---|---|---|---|
-| 各 rank 用自己预算（不对齐） | 8.7 ms（由 rank1 决定） | 7.3 ms | 0 |
-| 步首 all-reduce MIN（C_step=1.4ms） | 1.4 ms | 0 | 0 |
+| 各 rank 用自己预算 | 8.7 ms（由 rank1 决定） | 7.3 ms | 0 |
+| all-reduce MIN (1.4 ms) | 1.4 ms | 0 | 0 |
 
-在代价模型误差较小、组内确有同步点的前提下，单步可减少约 **7.3 ms** 同步等待。被 MIN 削掉的宽裕预算是后移而不是消失：对应 rank 本步少算的工作进入后续步骤。
+单步节省 **7.3 ms**。若每秒执行 50 个 prefill 步，累计节省 **365 ms/秒**——这是纯粹的吞吐收益，且不牺牲任何时延目标。
+
+代价：rank1/3 本步少算了 token，其工作被推到后续步骤。总工作量不变，但分布更均匀。
 
 ### 8.3 算例 C：桶间引擎重划
 
 某周期末观测到的配额需求：
 
-```text
+```
 D_0 = 120 ms    D_1 = 300 ms    D_2 = 380 ms    D_3 = 200 ms
 D_total = 1000 ms      N_total = 20 台
 ```
 
-```text
+```
 N_0 = round(20 × 0.12) = 2      （下限约束：≥1 ✓）
 N_1 = round(20 × 0.30) = 6
 N_2 = round(20 × 0.38) = 8
 N_3 = round(20 × 0.20) = 4
 ```
 
-若上一周期为 `(3, 6, 7, 4)`，则 Bucket 0 需减 1 台、Bucket 2 需加 1 台。若设定 `Δ_min = 2`，则 `|3−2| = 1 < 2`，本周期不执行迁移。
+若上一周期为 `(3, 6, 7, 4)`，则 Bucket 0 需减 1 台、Bucket 2 需加 1 台。
+
+若设定 `Δ_min = 2`，则 `|3-2| = 1 < 2`，**本周期不执行迁移**——这正是抑制抖动的设计意图。只有在需求持续偏离后才会实际搬迁。
 
 ### 8.4 算例 D：Vision patch 数与负载均衡
 
-```text
+```
 图像 A: 3840 × 2160, patch_size = 14 → (274) × (154) = 42,196 patches
 图像 B: 1920 × 1080, patch_size = 14 → (137) × (77)  = 10,549 patches
-图像 C:  720 × 1280, patch_size = 14 → (51) × (91)   = 4,641 patches
+图像 C:  720 × 1280, patch_size = 14 → (51) × (91)   =  4,641 patches
 ```
 
-同一张机器内三张卡的在途负载为：
+同一张机器内三张卡的在途负载（先到 A、C，现路由 B）：
 
-```text
+```
 GPU0: 42,196   GPU1: 4,641   GPU2: 0
 → 选 GPU2（argmin）
-→ 路由后 GPU2 = 10,549
+→ 路由后 GPU2 = 10,549，三者标准差显著低于选 GPU0/GPU1
 ```
+
+负载比最大达 **9:1**（42196 vs 4641），若随机落卡，期望 imbalance 约为总负载的 20%+；按 patch 数精确选卡可将其压到接近 0（仅剩在途任务完成时间差带来的瞬时偏差）。
 
 ---
 
 ## 9. 附录：关键伪代码汇总
 
-### A. Prefill 主循环（顺序修正版）
+### A. Prefill 主循环
 
 ```python
-def prefill_engine_loop(engine, buckets):
-    while running:
-        # ---- 阶段一：本地拉取（不通信）----
-        batch, P_i = [], 0
-        b_i = engine.remaining_quota                      # rank i 的本地剩余预算
-
-        while True:
-            req = buckets[engine.bucket].queue.peek_first_fit_or_none()
-            if req is None:
-                break
-
-            p_r = cost_model.predict(req.remain_tokens, req.prefix_len)
-            if b_i < p_r:
-                break                                     # 装不下，关闭本批
-
-            buckets[engine.bucket].queue.pop_front()
-            rank = min(engine.dp_ranks, key=lambda x: x.load_rank)
-            rank.assign(req)
-
-            # 拉取时按预测值预扣；此处绝不调用 all-reduce
-            b_i -= p_r
-            P_i += p_r
-            rank.load_rank += p_r
-            batch.append(req)
-
-        if not batch:
-            engine.idle_tick()
-            continue
-
-        # ---- 阶段二：正式步，先对齐、后反解、再执行、末修正 ----
-        # ① 步首对齐；若上一步尾已异步发起，这里只需 wait
-        if engine.ar_preposted:
-            C_step = engine.dp_group.wait_aligned_quota()
-        else:
-            C_step = all_reduce_min(engine.dp_group, b_i)
-        engine.ar_preposted = False
-
-        A_i = 0
-        consumed = 0
-
-        while batch and C_step - consumed >= MIN_USEFUL_BUDGET:
-            seq = batch[0]
-            c = seq.prefix_len
-            quota = C_step - consumed
-
-            # ② 用全组统一的 C_step 反解自己的 q
-            q = solve_q(quota, c)                         # 含 Δ 判支、回代校验、clamp
-
-            # ③ 整组同步执行
-            actual_ns = seq.execute_chunk(q)
-            A_i += actual_ns
-            consumed += cost_model.eval(q, c)
-
-            seq.prefix_len += q
-            if seq.done:
-                rank.load_rank -= cost_model.eval(q, c)
-                batch.pop(0)
-
-        # ④ 执行后按 predicted − actual 修正
-        engine.remaining_quota = max(b_i + (P_i - A_i), -engine.Q_b)
-
-        engine.report_bucket_demand()
-
-        # 可选优化：在步尾异步发起下一步 MIN；它服务下一步，不是本步回边
-        engine.dp_group.aligned_quota = all_reduce_min_async(
-            engine.dp_group,
-            engine.remaining_quota,
-        )
-        engine.ar_preposted = True
-
-
-def solve_q(quota, c):
+def solve_chunk(c, C_quota, remaining):
+    """给定统一预算 C_quota 与前缀长度 c，反解本步可推进的 token 数 q。"""
     A = cost_model.a
     B = cost_model.b * c + cost_model.d
-    C = cost_model.e * c + cost_model.f - quota
+    C = cost_model.e * c + cost_model.f - C_quota
 
     if A > 1e-12:
         disc = B * B - 4 * A * C
         if disc < 0:
-            q = Q_MIN
+            q = Q_MIN                              # 死锁防护
         elif abs(disc) < 1e-9 * B * B:
-            q = int(-B / (2 * A))
+            q = int(-B / (2 * A))                  # 顶点公式，防有效位损失
         else:
             q = int((-B + math.sqrt(disc)) / (2 * A))
     else:
-        q = int((quota - cost_model.e * c - cost_model.f) / (cost_model.b * c + cost_model.d))
+        denom = cost_model.b * c + cost_model.d
+        if denom > 0:
+            q = int((C_quota - cost_model.e * c - cost_model.f) / denom)  # 退化一次
+        else:
+            q = Q_MIN
 
-    q = min(max(q, Q_MIN), min(C_BUDGET, seq_total_len(c) - c))
-    while q > Q_MIN and cost_model.eval(q, c) > quota:
+    upper = min(C_BUDGET, remaining)
+    if upper <= 0:
+        return 0
+    if upper < Q_MIN:
+        return upper                               # 尾块不足 q_min
+
+    q = min(max(q, Q_MIN), upper)
+
+    # 回代校验：浮点误差不允许越界
+    while q > Q_MIN and cost_model.eval(q, c) > C_quota:
         q -= 1
+    # 若 cost(Q_MIN, c) 仍大于 C_quota，保留 Q_MIN 防死锁；本步可能轻微超预算。
     return q
+
+
+def prefill_engine_loop(engine, buckets):
+    rank = engine.rank
+    while running:
+        # ---- 跨 DP 组：只检查本桶 FIFO 队首，装不下就停止拉取（不扫全队列）----
+        q = buckets[engine.bucket].queue
+        if q and engine.remaining_quota >= cost_model.predict_total(q.head()):
+            req = q.popleft()
+            target = min(engine.dp_ranks, key=lambda r: r.load)
+            target.assign(req)
+            engine.remaining_quota -= cost_model.predict_total(req)
+
+        # ---- 步首：DP 组 all-reduce(MIN)，必须在反解之前 ----
+        # 无 pending 的 rank 也必须参与同一次 collective（上报大预算，不拉低 MIN），
+        # 只是本步跳过 execute；否则参与 rank 集合不一致会死锁。
+        aligned_quota = all_reduce_min(
+            engine.dp_group,
+            engine.remaining_quota if rank.has_pending() else BIG_QUOTA,
+        )
+
+        if rank.has_pending() and aligned_quota >= MIN_USEFUL_BUDGET:
+            seq = rank.queue.peek()
+            c = seq.prefix_len
+            remaining = seq.total_len - c
+            q_tokens = solve_chunk(c, aligned_quota, remaining)
+
+            if q_tokens > 0:
+                actual_ns = rank.execute_chunk(seq, q_tokens)
+                engine.remaining_quota -= actual_ns
+                seq.prefix_len += q_tokens
+                if seq.done:
+                    rank.queue.pop()
+
+        engine.report_bucket_demand()
 ```
-
-关键变化有三点：
-
-1. `all_reduce_min` 从 chunk 循环内移动到正式步首，每步恰好一次。
-2. `remaining_quota` 不是“执行后直接减 actual”，而是“拉取减 predict、步末加回 `P−A`”。
-3. 步尾异步归约只是下一步对齐的重叠优化；逻辑顺序仍是“下一步先 MIN，后反解”。
 
 ### B. 桶间引擎重划
 
@@ -757,11 +807,11 @@ def rebalance_engines(buckets, engines, cooldown, delta_min):
     N_total = len(engines)
 
     new_N = {b: max(1, round(N_total * D[b] / total)) for b in buckets}
-    new_N = fix_sum_constraint(new_N, N_total)
+    new_N = fix_sum_constraint(new_N, N_total)          # 修正舍入使总和守恒
 
     for b in buckets:
         diff = new_N[b] - len(buckets[b].engines)
-        if abs(diff) < delta_min:
+        if abs(diff) < delta_min:                        # 抑制抖动
             continue
         if diff > 0:
             migrate(engines_from_oversized_buckets(diff), to=buckets[b])
@@ -769,7 +819,7 @@ def rebalance_engines(buckets, engines, cooldown, delta_min):
             migrate(buckets[b].engines[:(-diff)], to=most_needed_bucket())
             buckets[b].engines = buckets[b].engines[(-diff):]
 
-    cooldown.reset()
+    cooldown.reset()                                     # 用上一轮值 ⇒ 一阶滞后，保证收敛
 ```
 
 ### C. Decode 二维启发式路由
@@ -781,12 +831,13 @@ def route_decode(req, decode_gpus, w_R=0.5, w_K=0.5):
     is_short = req.length < SHORT_THRESHOLD
 
     def score(g):
+        # 短请求偏好 (R 低, K 高) 的卡；长请求避开 K 高的卡
         r_term = (g.R + 1 - (0.8 if is_short else 0.0)) / R_max
         k_term = (g.K + req.length) / K_max
         return w_R * r_term + w_K * k_term
 
     candidates = [g for g in decode_gpus if g.K + req.length < g.KV_HARD_WATERMARK]
-    if not candidates:
+    if not candidates:                                   # 硬水位兜底
         candidates = spillover_or_reject(req, decode_gpus)
 
     target = min(candidates, key=score)
@@ -801,7 +852,7 @@ def route_decode(req, decode_gpus, w_R=0.5, w_K=0.5):
 PATCH = 14
 
 def patches_of(img):
-    return (img.width // PATCH) * (img.height // PATCH)
+    return (img.width  // PATCH) * (img.height // PATCH)     # 零成本、精确
 
 def route_vision(img, ve_machines):
     P = patches_of(img)
@@ -813,5 +864,5 @@ def route_vision(img, ve_machines):
         emb = gpu.vit_encode(img)                            # 原子操作，不可 chunk
         return emb
     finally:
-        gpu.in_flight -= P
+        gpu.in_flight -= P                                   # 异常路径也必须回滚，防泄漏
 ```
