@@ -1,5 +1,4 @@
 # DeepInfer EPLB：MoE 负载均衡与专家权重重排
-
 ---
 
 ## 1. 从一个问题开始：为什么热门专家会拖垮整群卡
@@ -36,8 +35,8 @@ DeepInfer 的 EPLB（Expert Parallel Load Balancing）用两级手段化解它�
 在展开算法之前，先记住三个数量关系，它们贯穿全文：
 
 - `num_physical = num_logical + num_redundant`，即物理槽位总数 = 逻辑专家数 + 冗余副本数；
-- `total_num_experts = ep_size × num_local_physical_experts`，因此 `num_logical + num_redundant` 必须能被 `ep_size` 整除（DeepInfer 的配置逻辑会把冗余下限向上取整到满足整除的值）；
-- 记 `capacity = num_local_physical_experts`（每个 rank 放几个物理专家），则 `num_ranks = num_physical // capacity`。
+- `total_num_experts = ep_size × num_local_physical_experts`，因此“逻辑专家数 + 冗余副本数”必须能被 ep size 整除（DeepInfer 的配置逻辑会把冗余下限向上取整到满足整除的值）；
+- 记 `capacity = num_local_physical_experts`（每个 rank 放几个物理专家），则 rank 数 = 物理专家总数 ÷ capacity。
 
 一句话直觉：**物理专家总数是一块固定大小的"地皮"，EPLB 要决定哪几块地给哪个逻辑专家，以及这些地怎么分到各 rank。**
 
@@ -45,7 +44,7 @@ DeepInfer 的 EPLB（Expert Parallel Load Balancing）用两级手段化解它�
 
 ## 2. 三张映射表：后面一切操作都围着它们转
 
-把物理槽位编号 `0 … num_physical-1` 想成"工位"，每轮规划就是给工位发牌子。三张表如下：
+把物理槽位编号 0 … 物理专家总数−1 想成“工位”，每轮规划就是给工位发牌子。三张表如下：
 
 | 表 | 形状 | 含义 | 主要用途 |
 |---|---|---|---|
@@ -53,7 +52,7 @@ DeepInfer 的 EPLB（Expert Parallel Load Balancing）用两级手段化解它�
 | `logical_to_physical_map` | `[num_layers, num_logical, num_redundant+1]` | 每个逻辑专家的副本槽位列表，无效位填 `-1` | 按专家查副本：分配冗余、查 senders |
 | `logical_count` | `[num_layers, num_logical]` | 该逻辑专家当前有几个副本 | 计算每副本负载 |
 
-这三张表互相冗余，但冗余的程度并不对称。`physical_to_logical_map` 与 `logical_to_physical_map` 确实**互为反查**——知道一张就能推出另一张；而 `logical_count` 只是由映射表**派生出的副本计数**，它能由另外两张表统计得到，反过来却无法凭一个计数还原出具体槽位分配。代码里正是利用这个不对称：`physical_to_logical_map` 方便"按槽位遍历"，`logical_to_physical_map` 方便"按专家查副本"，`logical_count` 只负责回答"这个专家现在有几份"。读者可以把前两张表想成数据库里互为反查的两个索引——冗余不是浪费，而是让不同视角的访问都变成 O(1)；第三张则是索引上派生出的统计列。
+这三张表互相冗余，但冗余的程度并不对称。物理→槽位映射表 与 逻辑→副本映射表 确实**互为反查**——知道一张就能推出另一张；而 副本计数表 只是由映射表**派生出的副本计数**，它能由另外两张表统计得到，反过来却无法凭一个计数还原出具体槽位分配。代码里正是利用这个不对称：物理→槽位映射表 方便"按槽位遍历"，逻辑→副本映射表 方便"按专家查副本"，副本计数表 只负责回答"这个专家现在有几份"。读者可以把前两张表想成数据库里互为反查的两个索引——冗余不是浪费，而是让不同视角的访问都变成 O(1)；第三张则是索引上派生出的统计列。
 
 ```mermaid
 flowchart TB
@@ -74,17 +73,17 @@ flowchart TB
     S2 -.->|"反查"| L0
 ```
 
-另外两个输入会在后面反复出现：`tokens_per_expert`（形状 `[num_steps, num_moe_layers, num_logical]`，最近 N 步每个逻辑专家收到的 token 数，是负载预测的原始信号）和 `capacity`（排布阶段的容量约束）。
+另外两个输入会在后面反复出现：历史负载张量（形状 `[num_steps, num_moe_layers, num_logical]`，最近 N 步每个逻辑专家收到的 token 数，是负载预测的原始信号）和 `capacity`（排布阶段的容量约束）。
 
 ---
 
 ## 3. 冗余副本分配：反复劈开最重的那一块
 
-入口函数 `rebalance_experts_global` 做的事分两步：**先定副本数（谁该多几份），再定位置（这些副本放哪张卡）**。本节讲前半，即"谁该多几份"。
+入口函数 rebalance experts global 做的事分两步：**先定副本数（谁该多几份），再定位置（这些副本放哪张卡）**。本节讲前半，即"谁该多几份"。
 
 ### 3.1 先把地皮划好
 
-初始化时，`physical_to_logical_map` 用 `torch.empty` 创建——前 `num_logical` 个槽位依次填 `0, 1, …, num_logical-1`，后 `num_redundant` 个槽位暂未初始化（语义上是"待分配"，字面并非 `-1` 占位），随即由接下来的循环逐个填满；对应地 `logical_to_physical_map[:, :, 0] = arange(num_logical)`，`logical_count` 全置 1。直觉上，每个逻辑专家先有一份"原配"工位，剩下的是待分配的"加座"。
+初始化时，物理→槽位映射表用 `torch.empty` 创建——前 num_logical 个槽位依次填 0, 1, …, num_logical−1，后 num_redundant 个槽位暂未初始化（语义上是"待分配"，字面并非 `-1` 占位），随即由接下来的循环逐个填满；对应地 `logical_to_physical_map[:, :, 0] = arange(num_logical)`，副本计数表全置 1。直觉上，每个逻辑专家先有一份"原配"工位，剩下的是待分配的"加座"。
 
 ### 3.2 目标函数：为什么是"每步每副本负载"峰值之和
 
@@ -94,7 +93,7 @@ $$\min \quad \max_{e}\ \frac{\text{tokens}_e}{\text{count}_e}$$
 
 为什么要除以 $\text{count}_e$？因为加了副本后，该专家的负载会被副本平分；真正决定卡上耗时的是**单个物理专家**上的负载，而不是逻辑专家的总负载。如果只看 $\max_e \text{tokens}_e$，会永远去复制本来就已经最热的专家、却忽略它复制一次后可能已经不再是瓶颈。
 
-但代码保留的是历史 **N 个 step** 的负载（`tokens_per_expert` 形状 `[num_steps, num_moe_layers, num_logical]`），而不是把它们先加总。于是精确目标是"每个历史步的每副本峰值，再对步求和"——与第 4 节物理排布的"每步最忙 rank 之和"是同一个口径：
+但代码保留的是历史 **N 个 step** 的负载（历史负载张量的形状 `[num_steps, num_moe_layers, num_logical]`），而不是把它们先加总。于是精确目标是"每个历史步的每副本峰值，再对步求和"——与第 4 节物理排布的"每步最忙 rank 之和"是同一个口径：
 
 $$\min \quad \sum_{s=1}^{\text{num\_steps}}\ \max_{e}\ \frac{\text{tokens}_{s,e}}{\text{count}_e}$$
 
@@ -106,18 +105,18 @@ $$\text{score}_{s,e} = \frac{\text{tokens}_{s,e}}{\text{logical\_count}_e},\qqua
 
 ### 3.3 两次 max、一次 scatter：把"试遍候选"压进张量运算
 
-朴素做法是对每个候选专家 e 都建一张新表、算一遍新目标值，代价 O(num_logical²)。代码里的写法把它压成了几次张量运算。先把目标写成可直接计算的形式：对候选 e，
+朴素做法是对每个候选专家 e 都建一张新表、算一遍新目标值，代价 O(逻辑专家数²)。代码里的写法把它压成了几次张量运算。先把目标写成可直接计算的形式：对候选 e，
 
 $$\text{cost}[l, e] \;=\; \sum_{s}\ \max\Big(\underbrace{\max_{e'\neq e}\text{score}_{s,l,e'}}_{\text{其余专家的峰值}},\ \text{score\_added}_{s,l,e}\Big)$$
 
-即"复制 e 之后，e 自己的每副本负载变成 `score_added`，其余专家不变，逐 step 取峰值再求和"，选 $e^* = \arg\min_e \text{cost}$。关键是第一项"去掉 e 之后的峰值"怎么便宜地得到。技巧是：
+即"复制 e 之后，e 自己的每副本负载变成 score added，其余专家不变，逐 step 取峰值再求和"，选 $e^* = \arg\min_e \text{cost}$。关键是第一项"去掉 e 之后的峰值"怎么便宜地得到。技巧是：
 
 1. `values, indices = score.max(-1)`，沿 expert 维取最热点，形状 `[steps, layers]`（`values` 即当前峰值，`indices` 是每步每层最热的专家号）；
-2. 以 `indices` 为"当前唯一可能决定峰值的位置"：把 `score_added` 在 `indices` 处 gather 出来，用 `scatter_` 回填进 `score` 的一份拷贝——得到"把 `indices` 所指专家换成 `score_added` 后的 score"；
+2. 以 `indices` 为"当前唯一可能决定峰值的位置"：把 score added 在 `indices` 处 gather 出来，用 `scatter_` 回填进 `score` 的一份拷贝——得到"把 `indices` 所指专家换成 score added 后的 score"；
 3. 对这份被改过的 score 再取一次 `max(-1)` 并沿 step 求和，形状 `[layers, logical]`——这就是**把 `indices` 专家复制一次之后**的目标值；
 4. `argmin(-1)` 沿 expert 维取最小，即本轮该复制的专家 j。
 
-**这里有一个必须说清的语义细节**：第 1 步的 `indices` 是每个 `(step, layer)` 各自的最热专家，不同 step 可能不同。所以严格地说，第 3 步算出的并不是"固定复制同一个 e"的 `cost`，而是"每个 step 各自复制其最热专家"的一个下界式估计；代码再用 `values.sum(0)` 之类的量做一次修正，使 `argmin` 落在 expert 维上并选出 j。换句话说，这是一次**带近似的贪心扫描**，而非对全部候选 e 的精确重算——它的成立条件是"峰值几乎总由同一个最热专家决定"（热门专家集中时确实如此），代价是极端同分场景下可能选到次优 j，但不破坏"优先复制最热专家"的方向。读代码时不必纠结这一步的精确性，抓住"用两次 max + 一次 scatter 把 O(num_logical²) 降成几次张量运算"这个意图即可。
+**这里有一个必须说清的语义细节**：第 1 步的 `indices` 是每个 `(step, layer)` 各自的最热专家，不同 step 可能不同。所以严格地说，第 3 步算出的并不是"固定复制同一个 e"的 `cost`，而是"每个 step 各自复制其最热专家"的一个下界式估计；代码再用 `values.sum(0)` 之类的量做一次修正，使 `argmin` 落在 expert 维上并选出 j。换句话说，这是一次**带近似的贪心扫描**，而非对全部候选 e 的精确重算——它的成立条件是"峰值几乎总由同一个最热专家决定"（热门专家集中时确实如此），代价是极端同分场景下可能选到次优 j，但不破坏"优先复制最热专家"的方向。读代码时不必纠结这一步的精确性，抓住"用两次 max + 一次 scatter 把 O(逻辑专家数²) 降成几次张量运算"这个意图即可。
 
 ```mermaid
 flowchart LR
@@ -128,7 +127,7 @@ flowchart LR
     E -->|"更新三张表"| A
 ```
 
-如此循环 `num_redundant` 轮，每轮复杂度 O(num_layers × num_logical × num_steps)，全程张量化、一次处理所有 layer。每轮选定 j 后更新三张表：新槽位 `physical_index = num_logical + i`，依次写入 `physical_to_logical_map[:, physical_index] = j`、`logical_to_physical_map[j, logical_count] = physical_index`、`logical_count[j] += 1`。
+如此循环 冗余副本数 轮，每轮复杂度 O(num_layers × num_logical × num_steps)，全程张量化、一次处理所有 layer。每轮选定 j 后更新三张表：新槽位 `physical_index = num_logical + i`，依次写入 `physical_to_logical_map[:, physical_index] = j`、`logical_to_physical_map[j, logical_count] = physical_index`、`logical_count[j] += 1`。
 
 > **算法视角**：这套"反复劈开当前最重那块"的规则，是 3.2 节目标 $\sum_s \max_e \text{score}_{s,e}$ 的贪心近似，等价于带基数约束的 makespan 调度启发式。它**不保证全局最优**，但极快、实践中足够好；3.3 的近似扫描又在其上叠了一层近似，两者都不影响"热门专家优先获得副本"这个主方向。
 
@@ -145,13 +144,13 @@ flowchart LR
 
 两处方向并不一致，但目标一致：都是把"理论上任意"的同分结果替换成"固定可复现"的结果。读者不要把它们当成同一条规则记，而要理解成"两个阶段各自钉死自己的平局"。
 
-至于 `score` 用扰动、`score_added` 用原始 `tokens` 这个细微不对称，也值得说一句：它不影响"优先复制最热专家"的贪心方向，作用是让 `values` 在非 argmax 位置保持严格相等，从而把偏置的效力集中到"决定谁是 argmax"上。它参与的是平局打破，而非主方向——读代码时知道它是"只为打破平局"即可。
+至于 `score` 用扰动、score added 用原始 `tokens` 这个细微不对称，也值得说一句：它不影响"优先复制最热专家"的贪心方向，作用是让 `values` 在非 argmax 位置保持严格相等，从而把偏置的效力集中到"决定谁是 argmax"上。它参与的是平局打破，而非主方向——读代码时知道它是"只为打破平局"即可。
 
 ---
 
 ## 4. 物理排布：把副本装进 rank，压平每一步的峰值
 
-副本数定好后，进入 `policy.py` 的后半——`_batch_greedy_indices`。它要解决的是装箱问题：把本层所有物理专家分到 `num_ranks` 个 rank、每 rank 恰好 `capacity` 个。
+副本数定好后，进入 `policy.py` 的后半——`_batch_greedy_indices`。它要解决的是装箱问题：把本层所有物理专家分到 rank 数 个 rank、每 rank 恰好 `capacity` 个。
 
 ### 4.1 目标为什么是"每一步最忙 rank 之和"
 
@@ -166,11 +165,11 @@ $$\min\ \sum_{i=1}^{\text{num\_steps}}\ \max_{j=1}^{\text{num\_ranks}} \big(\tex
 三个输入先备好（注意形状从 `[layers, num_logical]` 到 `[layers, num_physical]` 的那一跳）：
 
 - 先算**逻辑维**的每副本负载：`tokens_per_expert.sum(0) / logical_count`，形状 `[layers, num_logical]`；
-- 再用 `physical_to_logical_map` 把这份逻辑维负载 **gather 到物理维**，得到 `weights`，形状 `[layers, num_physical]`——每个物理槽位的历史总负载（副本已平分）。这一步不可省：冗余分配之后多个物理槽位指向同一逻辑专家，必须"按槽位查它属于哪个逻辑专家、再取该逻辑专家的负载"，形状才对得上；
-- `physical_order`：按 `weights` **降序**排列的物理槽位，形状 `[layers, num_physical]`，用 `stable=True` 保证同负载时保留原槽位顺序（又一次钉死确定性）；
-- `vectors`：同样是"换轴 + 除 count + gather 到物理维"，`tokens_per_expert` 换轴为 `[layers, num_logical, steps]`、除以 `logical_count` 得每副本每步负载，再经 `physical_to_logical_map` gather 成 `[layers, num_physical, steps]`。取 `expert_order = physical_to_logical_map.gather(physical_order)`，就得到降序序列上每个位置对应的逻辑专家，供主循环取 vector。
+- 再用 物理→槽位映射表 把这份逻辑维负载 **gather 到物理维**，得到 `weights`，形状 `[layers, num_physical]`——每个物理槽位的历史总负载（副本已平分）。这一步不可省：冗余分配之后多个物理槽位指向同一逻辑专家，必须"按槽位查它属于哪个逻辑专家、再取该逻辑专家的负载"，形状才对得上；
+- 降序槽位序列：按 `weights` **降序**排列的物理槽位，形状 `[layers, num_physical]`，用 `stable=True` 保证同负载时保留原槽位顺序（又一次钉死确定性）；
+- `vectors`：同样是"换轴 + 除 count + gather 到物理维"，历史负载张量 换轴为 `[layers, num_logical, steps]`、除以 副本计数表 得每副本每步负载，再经 物理→槽位映射表 gather 成 `[layers, num_physical, steps]`。取 `expert_order = physical_to_logical_map.gather(physical_order)`，就得到降序序列上每个位置对应的逻辑专家，供主循环取 vector。
 
-一句话：`weights` / `vectors` 是**物理槽位**视角的量，必须由逻辑维经映射表 gather 而来——跳过这一步，后面按 `physical_order` 排序就无从对齐。
+一句话：`weights` / `vectors` 是**物理槽位**视角的量，必须由逻辑维经映射表 gather 而来——跳过这一步，后面按 降序槽位序列 排序就无从对齐。
 
 **为什么要先按总负载降序？** 因为贪心对"大件"先放更稳：热门副本先挑位置，冷门副本后填缝。这是 LPT（Longest Processing Time first）的经典思路，直觉上就像搬家时先放大衣柜、再用小箱子塞缝，比反过来更不容易卡住。
 
@@ -184,7 +183,7 @@ $$\min\ \sum_{i=1}^{\text{num\_steps}}\ \max_{j=1}^{\text{num\_ranks}} \big(\tex
 | `peaks` | `[layers, steps]` | 当前各 step 的 rank 最大负载 |
 | `occupancy` | `[layers, ranks]` | 各 rank 已放几个专家 |
 
-按 `expert_order` 顺序，逐个放置专家（共 `num_physical` 轮）。每一轮的核心只有一行值得记住：
+按 降序专家序列 顺序，逐个放置专家（共 物理专家总数 轮）。每一轮的核心只有一行值得记住：
 
 ```text
 candidates = max(loads + vector, peaks)
@@ -215,9 +214,9 @@ flowchart TB
 
 ## 5. 逆映射：从"新位置放谁"到"旧位置去了哪"
 
-排布之前，`logical_to_physical_map` 里记的是**旧槽位号**。排布之后，旧槽位 x 的内容搬到了新槽位 `new_slot(x)`。要更新这张表，就得回答反过来的问题——"旧槽位 x 现在在哪？"这在数学上就是求 `indices` 的逆排列。
+排布之前，逻辑→副本映射表 里记的是**旧槽位号**。排布之后，旧槽位 x 的内容搬到了新槽位 `new_slot(x)`。要更新这张表，就得回答反过来的问题——"旧槽位 x 现在在哪？"这在数学上就是求 `indices` 的逆排列。
 
-技巧很简单：`indices` 是一个排列，`indices.argsort(-1)` 就是它的逆，满足 `inv[indices[k]] = k`。拿到逆表后，把整张 `logical_to_physical_map` 当成一个长向量，一次性查表替换：
+技巧很简单：`indices` 是一个排列，`indices.argsort(-1)` 就是它的逆，满足 `inv[indices[k]] = k`。拿到逆表后，把整张 逻辑→副本映射表 当成一个长向量，一次性查表替换：
 
 ```text
 flat     = logical_to_physical_map.view(num_moe_layers, -1)
@@ -260,7 +259,7 @@ flowchart LR
 2. **源不能被覆盖**：如果存在 `(a→b)` 和 `(b→c)` 两条搬运，先写 b 就会把 `a→b` 的源冲掉。解法是"先镜像/缓冲、后写目标"；
 3. **通信不能死锁**：P2P 收发双方必须对"谁发给谁、用哪个 buffer"达成一致，否则就是"你等我、我等你"。
 
-DeepInfer 给了两条实现路径，共用同一套规划逻辑，只是"远端数据怎么拿"不同：`expert_model_parallel_shuffle_inplace` 用 NCCL batched P2P 加接收缓冲，可跨节点、通用；`expert_model_parallel_shuffle_inplace_intranode` 用 `symm_mem`/IPC 把对端权重镜像成可直接读的内存，限单机、更快更简单。两者都要求各层 hidden_size 相同——P2P 版逐层复用 `recv_buffers`，IPC 版逐层复用同一块 `mirror`，前提并无差别（详见第 10 节）。我们先讲通用的 P2P 版，再回过来看 intranode 版如何更优雅。
+DeepInfer 给了两条实现路径，共用同一套规划逻辑，只是"远端数据怎么拿"不同：expert model parallel shuffle inplace 用 NCCL batched P2P 加接收缓冲，可跨节点、通用；expert model parallel shuffle inplace intranode 用 symm mem/IPC 把对端权重镜像成可直接读的内存，限单机、更快更简单。两者都要求各层 hidden_size 相同——P2P 版逐层复用 接收缓冲，IPC 版逐层复用同一块 `mirror`，前提并无差别（详见第 10 节）。我们先讲通用的 P2P 版，再回过来看 intranode 版如何更优雅。
 
 ```mermaid
 flowchart TB
@@ -280,13 +279,13 @@ flowchart TB
 
 ### 7.1 整体结构与缓冲复用
 
-逐 layer 调 `_shuffle_layer_p2p`；各层复用同一套 `recv_buffers`。复用之所以成立，前提是各层 hidden_size 相同、缓冲区大小一致。缓冲只在"层内"作中转，层与层之间可覆盖——这也是省显存的关键。
+逐 layer 调 `_shuffle_layer_p2p`；各层复用同一套 接收缓冲。复用之所以成立，前提是各层 hidden_size 相同、缓冲区大小一致。缓冲只在"层内"作中转，层与层之间可覆盖——这也是省显存的关键。
 
 ### 7.2 先解决卡内：能本地满足的就不走网络
 
 `_plan_intra_copies` 先处理最便宜的情况：源和目标在同一张卡上。
 
-输入是本卡的 `origin_local` 与 `current_local`（本卡槽位上的旧/新逻辑专家列表）。先标记 `received[i] = (origin_local[i] == current_local[i])`，即槽位 i 原位不变，无需远端数据、也无需拷贝。然后对每个目标槽位 dst，若它需要的逻辑专家在本卡某源槽位 src 上（且 dst 还没被满足），就记一个拷贝对 `(src, dst)`，并把 `received[dst]` 置 True。策略是贪心、先到先得：**每个 dst 只配一个 src，但一个 src 槽位可以满足多个 dst**——当同一 expert 在本卡旧布局占多个槽位、新布局也需要多份时，就会从同一个 src 复制到多个 dst。
+输入是本卡的 本卡旧布局 与 本卡新布局（本卡槽位上的旧/新逻辑专家列表）。先标记 `received[i] = (origin_local[i] == current_local[i])`，即槽位 i 原位不变，无需远端数据、也无需拷贝。然后对每个目标槽位 dst，若它需要的逻辑专家在本卡某源槽位 src 上（且 dst 还没被满足），就记一个拷贝对 `(src, dst)`，并把 `received[dst]` 置 True。策略是贪心、先到先得：**每个 dst 只配一个 src，但一个 src 槽位可以满足多个 dst**——当同一 expert 在本卡旧布局占多个槽位、新布局也需要多份时，就会从同一个 src 复制到多个 dst。
 
 这里埋着一个**源覆盖陷阱**，正是第 6 节"源不能被覆盖"那条约束落在本卡上的样子：某个卡内拷贝的 src 槽位，本身可能又是远端接收的目标槽位——如果先写远端目标，src 就变成了新权重，之后再执行卡内拷贝就会把新值复制到别处，静默出错。接收缓冲只保全了"远端收来的数据"，并不保全"本卡里作为拷贝源的旧权重"。所以收尾阶段必须遵守一个顺序：**先做完所有卡内拷贝对（此刻 src 仍是旧权重），再把接收缓冲写回远端接收目标，同一 expert 的其余目标槽位最后从已就位的缓冲复制**。换句话说，卡内拷贝的源是靠"执行顺序"保全的，而不是靠缓冲——这一点在 7.6 与第 10 节还会各点一次。
 
@@ -337,7 +336,7 @@ flowchart LR
 - `G = 1`：所有 P2P 塞进同一个桶，**最大并发**、搬运最快，但一次性挂起的请求最多，底层资源竞争与乱序风险也最高；
 - `G` 越大：每桶操作越少、桶间串行占比越高，**总并发越低**、搬运越慢，但越稳妥。
 
-所以"桶数越大越好"是错的——恰恰相反，桶数越小、每桶越大，并发越高。分桶的主要作用是**控制每批 P2P 的挂起数量**，避免一次性发起过多请求；环形等待（A 等 B、B 等 C、C 等 A）的风险也随之降低，但要注意 `batch_isend_irecv` 本身是非阻塞的，同桶内即便存在依赖环也不一定死锁，"避免环形等待"只是直觉化的近似说法，不是严格机制。最优 `G` 依赖 NVLink/RDMA 拓扑与 EP 大小，需要实测。
+所以"桶数越大越好"是错的——恰恰相反，桶数越小、每桶越大，并发越高。分桶的主要作用是**控制每批 P2P 的挂起数量**，避免一次性发起过多请求；环形等待（A 等 B、B 等 C、C 等 A）的风险也随之降低，但要注意 batch isend irecv 本身是非阻塞的，同桶内即便存在依赖环也不一定死锁，"避免环形等待"只是直觉化的近似说法，不是严格机制。最优 `G` 依赖 NVLink/RDMA 拓扑与 EP 大小，需要实测。
 
 ```mermaid
 sequenceDiagram
@@ -371,7 +370,7 @@ sequenceDiagram
 
 ## 8. 单机 IPC 版：用镜像和两次 barrier 换掉通信
 
-如果所有卡都在同一台机器上，可以做得更简单、更快。`expert_model_parallel_shuffle_inplace_intranode` 的前提是：各 rank 的权重通过 `symm_mem`/IPC 映射成"全员可读的镜像" `ipc_experts_weight[src_rank][...]`。镜像只有一层的量，逐层刷新、复用同一块内存。
+如果所有卡都在同一台机器上，可以做得更简单、更快。expert model parallel shuffle inplace intranode 的前提是：各 rank 的权重通过 symm mem/IPC 映射成"全员可读的镜像" `ipc_experts_weight[src_rank][...]`。镜像只有一层的量，逐层刷新、复用同一块内存。
 
 关键在于**两次 barrier 划出三个阶段**。每层开头、结尾各一次 `ep.barrier().wait()`：
 
@@ -415,7 +414,7 @@ sequenceDiagram
 
 ## 9. 把它们串起来：一次完整的 EPLB
 
-现在把前面各节拼成一条流水线。`ExpertLoadBalancer.step` 会在推理过程中累积最近 N 步的 `tokens_per_expert`；当步数到达重排间隔（或 prefill 结束后触发一次），就启动一次完整的 EPLB：
+现在把前面各节拼成一条流水线。`ExpertLoadBalancer.step` 会在推理过程中累积最近 N 步的 历史负载张量；当步数到达重排间隔（或 prefill 结束后触发一次），就启动一次完整的 EPLB：
 
 ```mermaid
 flowchart LR
@@ -428,9 +427,9 @@ flowchart LR
     G --> A
 ```
 
-1. 统计得到 `tokens_per_expert`；
-2. 调用 `rebalance_experts_global`，得到新的三张表和 `indices`（第 3、4 节）；
-3. 用新旧 `physical_to_logical_map` 调用 `expert_model_parallel_shuffle_inplace`（或 intranode 版），把权重就地搬到新布局（第 6、7、8 节）；
+1. 统计得到 历史负载张量；
+2. 调用 rebalance experts global，得到新的三张表和 `indices`（第 3、4 节）；
+3. 用新旧 物理→槽位映射表 调用 expert model parallel shuffle inplace（或 intranode 版），把权重就地搬到新布局（第 6、7、8 节）；
 4. 更新运行时映射与路由表，推理继续。
 
 整个过程对模型输出无影响——只是把"同一份专家权重"换了个物理位置。也因此，它可以在线、周期性地跑，持续跟着数据分布漂移做适配。官方部署文档给出的典型配置（以所引版本为准，随 commit 可能调整）是：Prefill 每卡约 4 个冗余专家、窗口 100 步、每 1000 步重排一次；Decode 每卡 1 个冗余、窗口 1000 步、每 10000 步重排一次。
@@ -445,13 +444,13 @@ flowchart LR
 
 **第二，确定性是刻意的、反复强化的。** 扰动偏置打破同分、`stable=True` 保留原序、argmin 同分取最小 ID——这些看似琐碎的细节，共同保证同一份输入永远得到同一份布局。对线上系统而言，可复现比"多压榨一点点"更重要。
 
-**第三，原地搬运的不变式只有一条，但"保全"有两种做法。** 无论 P2P 版还是 IPC 版，正确性的核心都是"**任何写目标槽位之前，源数据已被保全**"。区别在于保全手段：远端来的数据靠 `recv_buffers`（P2P）或镜像（IPC）保全；而本卡内作为拷贝源的旧权重，P2P 版靠**执行顺序**保全（先做完所有卡内拷贝，再写远端目标，见 7.2/7.6），IPC 版则统一从镜像读、天然不受覆盖影响。只要"写之前源已保全"这条成立，写覆盖的顺序就不再影响正确性；一旦破坏它，就会读到写了一半的权重，出现极难定位的诡异 bug。
+**第三，原地搬运的不变式只有一条，但"保全"有两种做法。** 无论 P2P 版还是 IPC 版，正确性的核心都是"**任何写目标槽位之前，源数据已被保全**"。区别在于保全手段：远端来的数据靠 接收缓冲（P2P）或镜像（IPC）保全；而本卡内作为拷贝源的旧权重，P2P 版靠**执行顺序**保全（先做完所有卡内拷贝，再写远端目标，见 7.2/7.6），IPC 版则统一从镜像读、天然不受覆盖影响。只要"写之前源已保全"这条成立，写覆盖的顺序就不再影响正确性；一旦破坏它，就会读到写了一半的权重，出现极难定位的诡异 bug。
 
 **第四，通信设计是在并发、死锁、显存之间做权衡。** 分桶数、优先机器内通信、用 broadcast 替代多对多（代码 TODO 里都写了）——这些优化的实质，都是尽量让"同一份数据少跨几次机、少发几遍"。
 
-**第五，正确性可以也必须被验证。** 一个稳妥的做法是：造小规模用例（2~4 rank、capacity 2~4），记录 shuffle 前各 rank 各槽位的 `(layer, expert_id)` 标识与权重 hash；跑完 shuffle 后，按新 `physical_to_logical_map` 核对每个槽位的权重 hash 是否与旧布局中对应逻辑专家一致。这种"搬前搬后对账"的验证思路，可以迁移到任何原地数据重排的场景。
+**第五，正确性可以也必须被验证。** 一个稳妥的做法是：造小规模用例（2~4 rank、capacity 2~4），记录 shuffle 前各 rank 各槽位的 `(layer, expert_id)` 标识与权重 hash；跑完 shuffle 后，按新 物理→槽位映射表 核对每个槽位的权重 hash 是否与旧布局中对应逻辑专家一致。这种"搬前搬后对账"的验证思路，可以迁移到任何原地数据重排的场景。
 
-**最后一点提醒**：`recv_buffers` 的复用依赖"各层 hidden_size 相同"这一前提。这一点对 IPC 版同样成立——`ipc_experts_weight` 是 `ep_size × n` 个形状为 `[num_local_experts, hidden_size_i]` 的张量，并没有 layer 维度，`_shuffle_layer_intranode` 每层取 `mirror = ipc_experts_weight[ep_rank]` 后执行 `m.copy_(weight)`，逐层复用同一块 mirror。所以一旦各层 `hidden_size` 不同，P2P 版的缓冲和 IPC 版的镜像都会形状不匹配而报错，**两版都得改**（按层 lazy 分配、或按 `max(hidden_size)` 统一分配再加 offset 视图、或各层独立 buffer，代价是多占显存）。两版的差异只在"远端数据怎么拿"（缓冲 vs 镜像），并不改变"缓冲/镜像按层复用"这一共同前提——硬件前提变了，最优实现也跟着变。
+**最后一点提醒**：接收缓冲 的复用依赖"各层 hidden_size 相同"这一前提。这一点对 IPC 版同样成立——IPC 镜像 是 `ep_size × n` 个形状为 `[num_local_experts, hidden_size_i]` 的张量，并没有 layer 维度，`_shuffle_layer_intranode` 每层取 `mirror = ipc_experts_weight[ep_rank]` 后执行 `m.copy_(weight)`，逐层复用同一块 mirror。所以一旦各层 hidden size 不同，P2P 版的缓冲和 IPC 版的镜像都会形状不匹配而报错，**两版都得改**（按层 lazy 分配、或按 `max(hidden_size)` 统一分配再加 offset 视图、或各层独立 buffer，代价是多占显存）。两版的差异只在"远端数据怎么拿"（缓冲 vs 镜像），并不改变"缓冲/镜像按层复用"这一共同前提——硬件前提变了，最优实现也跟着变。
 
 ---
 
@@ -473,5 +472,4 @@ flowchart LR
 | `indices` | 物理排布结果：旧槽位的一个排列，形状 `[layers, physical]`，按 rank 分块 |
 | `origin_local` / `current_local` | 本卡旧布局 / 新布局下各槽位的逻辑专家 |
 | `DEEPINFER_REARRANGE_P2P_GROUPS` | P2P 分桶数，调节并发与死锁风险的旋钮 |
-
 
