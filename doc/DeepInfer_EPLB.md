@@ -1,4 +1,5 @@
 # DeepInfer EPLB：MoE 负载均衡与专家权重重排
+
 ---
 
 ## 1. 从一个问题开始：为什么热门专家会拖垮整群卡
@@ -91,13 +92,13 @@ flowchart TB
 
 $$\min \quad \max_{e}\ \frac{\text{tokens}_e}{\text{count}_e}$$
 
-为什么要除以 `count_e`？因为加了副本后，该专家的负载会被副本平分；真正决定卡上耗时的是**单个物理专家**上的负载，而不是逻辑专家的总负载。如果只看 `max(tokens_e)`，会永远去复制本来就已经最热的专家、却忽略它复制一次后可能已经不再是瓶颈。
+为什么要除以 $\text{count}_e$？因为加了副本后，该专家的负载会被副本平分；真正决定卡上耗时的是**单个物理专家**上的负载，而不是逻辑专家的总负载。如果只看 $\max_e \text{tokens}_e$，会永远去复制本来就已经最热的专家、却忽略它复制一次后可能已经不再是瓶颈。
 
 但代码保留的是历史 **N 个 step** 的负载（`tokens_per_expert` 形状 `[num_steps, num_moe_layers, num_logical]`），而不是把它们先加总。于是精确目标是"每个历史步的每副本峰值，再对步求和"——与第 4 节物理排布的"每步最忙 rank 之和"是同一个口径：
 
 $$\min \quad \sum_{s=1}^{\text{num\_steps}}\ \max_{e}\ \frac{\text{tokens}_{s,e}}{\text{count}_e}$$
 
-注意这两个式子并不等价：`max_e` 与 `sum_s` 不能交换。讲义先给出直觉版是为了突出"除以 count"这个要点，请以后一式为准。为此定义两个量（都沿 step 维保留）：
+注意这两个式子并不等价：$\max_e$ 与 $\sum_s$ 不能交换。讲义先给出直觉版是为了突出"除以 count"这个要点，请以后一式为准。为此定义两个量（都沿 step 维保留，下标 $s$ 表示 step、$e$ 表示专家）：
 
 $$\text{score}_{s,e} = \frac{\text{tokens}_{s,e}}{\text{logical\_count}_e},\qquad \text{score\_added}_{s,e} = \frac{\text{tokens}_{s,e}}{\text{logical\_count}_e+1}$$
 
@@ -109,7 +110,7 @@ $$\text{score}_{s,e} = \frac{\text{tokens}_{s,e}}{\text{logical\_count}_e},\qqua
 
 $$\text{cost}[l, e] \;=\; \sum_{s}\ \max\Big(\underbrace{\max_{e'\neq e}\text{score}_{s,l,e'}}_{\text{其余专家的峰值}},\ \text{score\_added}_{s,l,e}\Big)$$
 
-即"复制 e 之后，e 自己的每副本负载变成 `score_added`，其余专家不变，逐 step 取峰值再求和"，选 `e* = argmin_e cost`。关键是第一项"去掉 e 之后的峰值"怎么便宜地得到。技巧是：
+即"复制 e 之后，e 自己的每副本负载变成 `score_added`，其余专家不变，逐 step 取峰值再求和"，选 $e^* = \arg\min_e \text{cost}$。关键是第一项"去掉 e 之后的峰值"怎么便宜地得到。技巧是：
 
 1. `values, indices = score.max(-1)`，沿 expert 维取最热点，形状 `[steps, layers]`（`values` 即当前峰值，`indices` 是每步每层最热的专家号）；
 2. 以 `indices` 为"当前唯一可能决定峰值的位置"：把 `score_added` 在 `indices` 处 gather 出来，用 `scatter_` 回填进 `score` 的一份拷贝——得到"把 `indices` 所指专家换成 `score_added` 后的 score"；
@@ -472,3 +473,5 @@ flowchart LR
 | `indices` | 物理排布结果：旧槽位的一个排列，形状 `[layers, physical]`，按 rank 分块 |
 | `origin_local` / `current_local` | 本卡旧布局 / 新布局下各槽位的逻辑专家 |
 | `DEEPINFER_REARRANGE_P2P_GROUPS` | P2P 分桶数，调节并发与死锁风险的旋钮 |
+
+
