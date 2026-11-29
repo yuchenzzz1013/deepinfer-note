@@ -1,5 +1,4 @@
 # DeepInfer EPLB：MoE 负载均衡与专家权重重排
-
 ---
 
 ## 1. 从一个问题开始：为什么热门专家会拖垮整群卡
@@ -90,17 +89,17 @@ flowchart TB
 
 先给直觉版，再给精确版。直觉上我们要压制的是"每副本负载"的最大值：
 
-$$\min \quad \max_{e}\ \frac{\text{tokens}_e}{\text{count}_e}$$
+$$\min \quad \max_{e}\ \frac{T_e}{c_e}$$, 其中 $T_e$ 为专家 e 的历史总 token 数，$c_e$ 为其副本数。
 
-为什么要除以 $\text{count}_e$？因为加了副本后，该专家的负载会被副本平分；真正决定卡上耗时的是**单个物理专家**上的负载，而不是逻辑专家的总负载。如果只看 $\max_e \text{tokens}_e$，会永远去复制本来就已经最热的专家、却忽略它复制一次后可能已经不再是瓶颈。
+为什么要除以 $c_e$？因为加了副本后，该专家的负载会被副本平分；真正决定卡上耗时的是**单个物理专家**上的负载，而不是逻辑专家的总负载。如果只看 $\max_e T_e$，会永远去复制本来就已经最热的专家、却忽略它复制一次后可能已经不再是瓶颈。
 
 但代码保留的是历史 **N 个 step** 的负载（历史负载张量的形状 `[步数, MoE 层数, 逻辑专家数]`），而不是把它们先加总。于是精确目标是"每个历史步的每副本峰值，再对步求和"——与第 4 节物理排布的"每步最忙 rank 之和"是同一个口径：
 
-$$\min \quad \sum_{s=1}^{\text{num\_steps}}\ \max_{e}\ \frac{\text{tokens}_{s,e}}{\text{count}_e}$$
+$$\min \quad \sum_{s=1}^{N}\ \max_{e}\ \frac{T_{s,e}}{c_e}$$, 其中 N 为统计步数，$T_{s,e}$ 为专家 e 在第 s 步的 token 数。
 
 注意这两个式子并不等价：$\max_e$ 与 $\sum_s$ 不能交换。讲义先给出直觉版是为了突出"除以 count"这个要点，请以后一式为准。为此定义两个量（都沿 step 维保留，下标 $s$ 表示 step、$e$ 表示专家）：
 
-$$\text{score}_{s,e} = \frac{\text{tokens}_{s,e}}{\text{count}_e},\qquad \text{score\_added}_{s,e} = \frac{\text{tokens}_{s,e}}{\text{count}_e+1}$$
+$$s_{s,e} = \frac{T_{s,e}}{c_e},\qquad s^{+}_{s,e} = \frac{T_{s,e}}{c_e+1}$$, 前者是当前每副本负载，后者是这一轮复制 e 后它的新每副本负载。
 
 前者是"当前各专家各步的每副本负载"，后者是"若这一轮复制 e，e 在各步的新每副本负载"。
 
@@ -108,23 +107,23 @@ $$\text{score}_{s,e} = \frac{\text{tokens}_{s,e}}{\text{count}_e},\qquad \text{s
 
 朴素做法是对每个候选专家 e 都建一张新表、算一遍新目标值，代价 O(逻辑专家数²)。代码里的写法把它压成了几次张量运算。先把目标写成可直接计算的形式：对候选 e，
 
-$$\text{cost}[l, e] \;=\; \sum_{s}\ \max\Big(\underbrace{\max_{e'\neq e}\text{score}_{s,l,e'}}_{\text{其余专家的峰值}},\ \text{score\_added}_{s,l,e}\Big)$$
+$$C[l,e] \;=\; \sum_{s=1}^{N}\ \max\Big(\underbrace{\max_{e'\neq e} s_{s,l,e'}}_{\text{其余专家峰值}},\ s^{+}_{s,l,e}\Big),\qquad e^{*}=\arg\min_{e} C[l,e].$$
 
 即"复制 e 之后，e 自己的每副本负载变成 score added，其余专家不变，逐 step 取峰值再求和"，选 $e^* = \arg\min_e \text{cost}$。关键是第一项"去掉 e 之后的峰值"怎么便宜地得到。技巧是：
 
-1. `values, indices = score.max(-1)`，沿 expert 维取最热点，形状 `[steps, layers]`（`values` 即当前峰值，排布结果序列 是每步每层最热的专家号）；
+1. `values, indices = score 沿专家维取最大`，沿 expert 维取最热点，形状 `[steps, layers]`（`values` 即当前峰值，排布结果序列 是每步每层最热的专家号）；
 2. 以 排布结果序列 为"当前唯一可能决定峰值的位置"：把 score added 在 排布结果序列 处 gather 出来，用 按索引回填操作 回填进 `score` 的一份拷贝——得到"把 排布结果序列 所指专家换成 score added 后的 score"；
-3. 对这份被改过的 score 再取一次 `max(-1)` 并沿 step 求和，形状 `[layers, logical]`——这就是**把 排布结果序列 专家复制一次之后**的目标值；
-4. `argmin(-1)` 沿 expert 维取最小，即本轮该复制的专家 j。
+3. 对这份被改过的 score 再取一次 沿专家维取最大（max） 并沿 step 求和，形状 `[layers, logical]`——这就是**把 排布结果序列 专家复制一次之后**的目标值；
+4. 沿专家维取最小（argmin） 沿 expert 维取最小，即本轮该复制的专家 j。
 
 **这里有一个必须说清的语义细节**：第 1 步的 排布结果序列 是每个 `(step, layer)` 各自的最热专家，不同 step 可能不同。所以严格地说，第 3 步算出的并不是"固定复制同一个 e"的 `cost`，而是"每个 step 各自复制其最热专家"的一个下界式估计；代码再用 `values.sum(0)` 之类的量做一次修正，使 `argmin` 落在 expert 维上并选出 j。换句话说，这是一次**带近似的贪心扫描**，而非对全部候选 e 的精确重算——它的成立条件是"峰值几乎总由同一个最热专家决定"（热门专家集中时确实如此），代价是极端同分场景下可能选到次优 j，但不破坏"优先复制最热专家"的方向。读代码时不必纠结这一步的精确性，抓住"用两次 max + 一次 scatter 把 O(逻辑专家数²) 降成几次张量运算"这个意图即可。
 
 ```mermaid
 flowchart LR
-    A["score[s,l,e]\n= tokens / count"] --> B["score.max(-1)\n→ values, indices[s,l]"]
+    A["score[s,l,e]\n= tokens / count"] --> B["score 沿专家维取最大\n→ values, indices[s,l]"]
     B --> C["按索引回填：在 indices 处\n回填复制后每副本负载"]
     C --> D["再 max(-1) 并 sum(step)\n→ [layers, logical]"]
-    D --> E["argmin(-1)\n→ 本轮复制对象 j"]
+    D --> E["沿专家维取最小\n→ 本轮复制对象 j"]
     E -->|"更新三张表"| A
 ```
 
@@ -140,7 +139,7 @@ flowchart LR
 
 这里要把**两个阶段的平局规则分开看**，它们不是同一条规则：
 
-- **副本分配阶段（本节）**：偏置 `逻辑编号序 * 1e-4` 加在 expert 维上，编号大的专家 `score` 略大，`max(-1)` 优先选它——同分时偏向**编号大**的一方。副作用几乎可忽略：只有两个专家的 `score`（注意是 `tokens/count`，换算成 token 差距即 `1e-4 × count`）差距小于 1e-4 时，才会因偏置而改变选择。
+- **副本分配阶段（本节）**：偏置 `逻辑编号序 * 1e-4` 加在 expert 维上，编号大的专家 `score` 略大，沿专家维取最大（max） 优先选它——同分时偏向**编号大**的一方。副作用几乎可忽略：只有两个专家的 `score`（注意是 `tokens/count`，换算成 token 差距即 `1e-4 × count`）差距小于 1e-4 时，才会因偏置而改变选择。
 - **物理排布阶段（第 4 节）**：排序用 `stable=True` 保留原槽位顺序，`argmin` 同分取**最小 rank ID**——同分时偏向**编号小**的一方。
 
 两处方向并不一致，但目标一致：都是把"理论上任意"的同分结果替换成"固定可复现"的结果。读者不要把它们当成同一条规则记，而要理解成"两个阶段各自钉死自己的平局"。
@@ -157,7 +156,7 @@ flowchart LR
 
 注释里写得很清楚，逐 layer 独立地最小化：
 
-$$\min\ \sum_{i=1}^{\text{num\_steps}}\ \max_{j=1}^{\text{num\_ranks}} \big(\text{rank } j \text{ 在 step } i \text{ 的负载}\big)$$
+$$\min\ \sum_{i=1}^{N}\ \max_{j=1}^{R}\ L_{j,i}$$, 其中 N 为统计步数，R 为 rank 数（即 EP 并行度），$L_{j,i}$ 为 rank j 在第 i 步的累计负载。
 
 换成大白话：让"每个历史步中最忙 rank 的负载"之和尽量小。这是 **min-max（makespan）视角**，而不是"让总量平均"。为什么不能只求总量平均？因为总量平均可能让某一步的所有热点恰好挤在一张卡上——那一步的尾延迟就爆了，而这正是推理最怕的。
 
