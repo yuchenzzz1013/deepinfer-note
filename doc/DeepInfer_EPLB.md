@@ -1,4 +1,4 @@
-# DeepInfer EPLB：MoE 负载均衡与专家权重重排
+# 动手学 DeepInfer EPLB：MoE 负载均衡与专家权重重排
 
 ---
 
@@ -124,7 +124,7 @@ $$
 
 其中 $P(s,l,e)$ 表示第 l 层第 s 步、除 e 以外各专家每副本负载的最大值。
 
-即"复制 e 之后，e 自己的每副本负载变成 score added，其余专家不变，逐 step 取峰值再求和"，选 $e^* = \arg\mine \text{cost}$。关键是第一项"去掉 e 之后的峰值"怎么便宜地得到。技巧是：
+即"复制 e 之后，e 自己的每副本负载变成 score added，其余专家不变，逐 step 取峰值再求和"，选 $e^* = \arg\min\; C(l,e)$（沿专家维取最小）。关键是第一项"去掉 e 之后的峰值"怎么便宜地得到。技巧是：
 
 1. `values, indices = score 沿专家维取最大`，沿 expert 维取最热点，形状 `[steps, layers]`（`values` 即当前峰值，排布结果序列 是每步每层最热的专家号）；
 2. 以 排布结果序列 为"当前唯一可能决定峰值的位置"：把 score added 在 排布结果序列 处 gather 出来，用 按索引回填操作 回填进 `score` 的一份拷贝——得到"把 排布结果序列 所指专家换成 score added 后的 score"；
